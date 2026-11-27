@@ -3525,7 +3525,8 @@ private:
         batches_.clear();
         poles_.clear();
         BuildFaceRemainder();
-        const std::vector<roads::MeshPiece> pieces = network_.BuildMesh(&poles_);
+        std::vector<roads::MeshPiece> pieces = network_.BuildMesh(&poles_);
+        for (roads::MeshPiece& piece : pieces) TurnWorldWallUvs(piece);
         PreviewFlares();
         for (const roads::MeshPiece& piece : pieces) {
             for (const roads::MeshGroup& group : piece.groups) {
@@ -3556,6 +3557,19 @@ private:
         const u32 hash = TextureNameHash(upper);
         hashes_[name] = hash;
         return hash;
+    }
+
+    // UG2's lane and wall textures run along V, the wall's height across U. A native NFS World texture is a
+    // picture the right way up: on its walls U runs along the road and V up.
+    void TurnWorldWallUvs(roads::MeshPiece& piece) {
+        if (!nfs::IsWorld()) return;
+        const roads::Segment* s = piece.segment ? network_.FindSegment(piece.segment) : nullptr;
+        if (!s) return;
+        for (roads::MeshGroup& g : piece.groups) {
+            if (g.texture != s->profile.wallTexture) continue;
+            if (g.texture.rfind("RDP_", 0) == 0) continue;
+            for (roads::MeshVertex& v : g.vertices) v.uv = Vec2{ v.uv.y, 1.0f - v.uv.x };
+        }
     }
 
     // Region textures offered in the drop-downs, most used first.
@@ -3695,14 +3709,25 @@ private:
         };
         for (const auto& [uses, name] : all) {
             if (!uses) continue;
-            if (name.rfind("RDP_", 0) == 0) lanes_.push_back(Widen(name));
-            if (has(name, { "SIDEWALK", "PAVE", "CONCRET", "CURB", "GRAVEL" })) walks_.push_back(Widen(name));
-            if (has(name, { "WALL", "BARRIER", "CONCRET", "FENCE", "BRICK" })) walls_.push_back(Widen(name));
+            if (name.rfind("FRS_", 0) == 0) continue;   // the editor's own copies
+            if (name.rfind("RDP_", 0) == 0 || has(name, { "PAVEMENT", "ASPHALT", "ROADSTRIP", "_LANE", "INTERSECT" }))
+                lanes_.push_back(Widen(name));
+            if (has(name, { "SIDEWALK", "PAVE", "CONCRET", "CURB", "GRAVEL", "KERB" }) && !has(name, { "PAVEMENT" }))
+                walks_.push_back(Widen(name));
+            if (has(name, { "WALL", "BARRIER", "CONCRET", "FENCE", "BRICK", "GUARD", "JERSEY" })) walls_.push_back(Widen(name));
         }
-        const auto cap = [](std::vector<std::wstring>& list) { if (list.size() > 120) list.resize(120); };
+        const auto cap = [](std::vector<std::wstring>& list) {
+            std::vector<std::wstring> once;
+            for (const std::wstring& name : list)
+                if (std::find(once.begin(), once.end(), name) == once.end()) once.push_back(name);
+            if (once.size() > 250) once.resize(250);
+            list = std::move(once);
+        };
         cap(lanes_);
         cap(walks_);
         cap(walls_);
+        LOG_INFO("roads: texture choices: %zu lane, %zu sidewalk, %zu wall (first lane %S)", lanes_.size(), walks_.size(),
+                 walls_.size(), lanes_.empty() ? L"-" : lanes_.front().c_str());
     }
 
     // Pictures of textures and models, for the properties panel.
@@ -10725,12 +10750,14 @@ void RoadsExtension::Bake() {
 
     if (worldGame) {
         size_t swapped = 0;
-        for (roads::MeshPiece& piece : pieces)
+        for (roads::MeshPiece& piece : pieces) {
+            TurnWorldWallUvs(piece);
             for (roads::MeshGroup& g : piece.groups)
                 if (!app_.World()->FindTexture(TextureHash(g.texture))) {
                     g.texture = WorldRoadTexture(g.texture);
                     ++swapped;
                 }
+        }
         if (swapped) LOG_INFO("roads: %zu groups drawn with NFS World road textures in place of names it lacks", swapped);
     }
 
