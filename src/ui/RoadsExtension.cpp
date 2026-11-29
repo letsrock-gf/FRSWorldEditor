@@ -14,6 +14,7 @@
 #include "core/Log.h"
 #include "io/CollisionEdit.h"
 #include "io/TextureImport.h"
+#include "io/WorldTexture.h"
 #include "io/WorldWrite.h"
 #include "nfs/SceneryEdit.h"
 #include "nfs/TextureDecode.h"
@@ -406,7 +407,7 @@ enum Field {
     kLanesForward = 20, kLanesBackward, kLaneWidth, kLaneCentre, kLaneInner, kTextureLength,
     kSidewalkWidth, kSidewalkHeight, kSidewalkTexture,
     kWallLeft, kWallRight, kWallHeight, kWallTexture, kWallTextureLength,
-    kPoleModel = 50, kPoleSpacing, kPoleSides, kPoleInset, kPoleTurn,
+    kPoleModel = 50, kPoleSpacing, kPoleSides, kPoleInset, kPoleTurn, kPoleMount, kPoleHeight,
     kAmbient = 60, kLampColor, kLampRadius, kLampStrength,
     kBrush = 80, kBrushRadius, kBrushStrength, kBrushLayer, kLayerCount, kConform, kShoulder, kSink,
     kTerrainAmbient, kMargin,
@@ -3579,19 +3580,20 @@ private:
             if (texture) texturesByName_[Widen(texture->name)] = texture;
         modelsByName_.clear();
         poleModels_.clear();
-        std::vector<std::pair<u32, std::wstring>> lights;
+        std::vector<std::wstring> lights;
         for (const nfs::SolidObject* model : world.AllModels()) {
             if (!model) continue;
             const std::wstring name = Widen(model->name);
             modelsByName_[name] = model;
-            const bool light = model->name.find("LIGHT") != std::string::npos ||
+            if (model->IsTerrain() || roads::IsBakedRoadModel(model->name)) continue;
+            const bool named = model->name.find("LIGHT") != std::string::npos ||
                                model->name.find("LAMP") != std::string::npos ||
                                model->name.find("POLE") != std::string::npos ||
                                model->name.find("POST") != std::string::npos;
-            if (light && !model->IsTerrain() && !roads::IsBakedRoadModel(model->name))
-                lights.push_back({ model->TriangleCount(), name });
+            if (named) lights.push_back(name);
         }
-        std::sort(lights.begin(), lights.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
+        std::sort(lights.begin(), lights.end());
+        LOG_INFO("roads: street light models: %zu", lights.size());
         {
             std::map<std::string, u32> ground;
             for (const nfs::SolidObject* model : world.AllModels())
@@ -3692,8 +3694,8 @@ private:
         wallModels_.erase(std::unique(wallModels_.begin() + 1, wallModels_.end()), wallModels_.end());
         if (wallModels_.size() > 300) wallModels_.resize(300);
         poleModels_.push_back(L"-");
-        for (const auto& light : lights)
-            if (poleModels_.empty() || poleModels_.back() != light.second) poleModels_.push_back(light.second);
+        for (const std::wstring& light : lights)
+            if (poleModels_.empty() || poleModels_.back() != light) poleModels_.push_back(light);
         if (poleModels_.size() > 300) poleModels_.resize(300);
         lanes_.clear();
         walks_.clear();
@@ -8763,6 +8765,13 @@ void RoadsExtension::FillRoad(PropertiesPanel::View& view, const roads::Segment&
            kPoleInset);
     AddRow(view, L"Street lights", L"Turn", Number(p.poleTurn),
            L"Degrees added to each pole's heading, for a model whose arm does not face the road.", kPoleTurn);
+    AddRow(view, L"Street lights", L"Mount", p.poleMount == 1 ? L"Wall" : L"Ground",
+           L"Ground: stood beside the road. Wall: on the wall beside it -- the tunnel's, else the road's wall, else "
+           L"Inset past the edge -- facing the road.",
+           kPoleMount, { L"Ground", L"Wall" });
+    if (p.poleMount == 1)
+        AddRow(view, L"Street lights", L"Height", Number(p.poleHeight), L"How high over the road a wall light hangs.",
+               kPoleHeight);
     AddRow(view, L"Light", L"Ambient", Fmt(L"%06X", p.ambient & 0xFFFFFF),
            L"The night light everywhere, RRGGBB. The game draws texture x colour x 2: 383C42 is its own roads' "
            L"dim blue-grey, 808080 the texture as it is.", kAmbient);
@@ -9015,6 +9024,8 @@ void RoadsExtension::ApplyRoad(roads::RoadProfile& p, int only) {
     if (readText(kPoleSides, text))
         for (int k = 0; k < 5; ++k)
             if (text == kSideNames[k]) p.poleSides = k;
+    if (readNumber(kPoleHeight, value)) p.poleHeight = std::clamp(value, 0.0f, 30.0f);
+    if (readText(kPoleMount, text)) p.poleMount = text == L"Wall" ? 1 : 0;
     if (readText(kPoleModel, text)) {
         const std::string name = Narrow(text);
         p.poleModel = name == "-" ? std::string() : name;

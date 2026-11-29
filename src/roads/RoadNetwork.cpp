@@ -1603,6 +1603,36 @@ void PlacePoles(const Segment& segment, const std::vector<Station>& stations, st
             default: sides = { 1 }; break;
         }
         for (int side : sides) {
+            const Vec3 inward = right * (float)-side;
+            if (p.poleMount == 1) {
+                // On the wall's face: the tunnel's (its arch leans in above the springing), else the road's wall
+                // at the edge, else poleInset past the edge.
+                const float h = std::max(0.0f, p.poleHeight);
+                float lateral = p.Edge(side) + (((side < 0 ? p.wallLeft : p.wallRight)) ? 0.0f : p.poleInset);
+                if (p.tunnel) {
+                    const float half = std::max(p.Edge(-1), p.Edge(1)) + std::max(0.3f, p.wallThickness);
+                    const float height = std::max(3.0f, p.tunnelHeight);
+                    const float spring = std::min(height * 0.55f, height - 1.0f);
+                    const float rise = p.tunnelShape == 1 ? 0.0f : std::clamp((h - spring) / (height - spring), 0.0f, 0.95f);
+                    lateral = (h > spring && p.tunnelShape != 1 ? half * std::sqrt(1.0f - rise * rise) : half) - 0.05f;
+                }
+                Pole pole;
+                pole.model = p.poleModel;
+                pole.segment = segment.id;
+                pole.onWall = true;
+                pole.position = point + right * (lateral * (float)side * std::cos(bank)) +
+                                Vec3{ 0.0f, 0.0f, lateral * (float)side * std::sin(bank) + h };
+                pole.heading = Degrees(std::atan2(inward.y, inward.x)) + p.poleTurn;
+                pole.lamp = pole.position + inward * 0.5f;
+                pole.color = p.lampColor;
+                pole.radius = p.lampRadius;
+                pole.strength = p.lampStrength;
+                pole.underRoof = p.tunnel;
+                pole.along = s0.forward;
+                pole.across = 2.0f * lateral + 0.2f;   // from the wall to the far wall
+                out.push_back(pole);
+                continue;
+            }
             const float lateral = p.Walk(side) ? std::max(p.HalfRoad(), p.Edge(side) - p.poleInset)
                                                : p.HalfRoad() + p.poleInset;
             Pole pole;
@@ -1611,7 +1641,6 @@ void PlacePoles(const Segment& segment, const std::vector<Station>& stations, st
             pole.position = point + right * (lateral * (float)side * std::cos(bank)) +
                             Vec3{ 0.0f, 0.0f, lateral * (float)side * std::sin(bank) + (p.Walk(side) ? p.sidewalkHeight : 0.0f) };
             // Facing the road: towards its middle.
-            const Vec3 inward = right * (float)-side;
             pole.heading = Degrees(std::atan2(inward.y, inward.x)) + p.poleTurn;
             // The lamp hangs over the road's edge, up high.
             pole.lamp = pole.position + inward * 2.0f + Vec3{ 0.0f, 0.0f, 7.0f };
@@ -3222,6 +3251,7 @@ std::vector<MeshPiece> Network::BuildMesh(std::vector<Pole>* polesOut) const {
             posts.name = postsName;
             posts.segment = s.id;
             for (size_t k = polesBefore; k < poles.size(); ++k) {
+                if (poles[k].onWall) continue;
                 const Vec3 c = poles[k].position;
                 const float w = 0.25f;
                 CollisionWall post;
@@ -3966,6 +3996,7 @@ bool Network::Save(const std::wstring& path) const {
             << p.tunnelLightSpacing << " " << p.tunnelLightColor << " " << p.tunnelPortalSize << " "
             << p.tunnelPortalDepth << " " << Token(p.tunnelWall) << " " << Token(p.tunnelRoof) << " "
             << Token(p.tunnelPortal);
+        out << " " << p.poleMount << " " << p.poleHeight;
         out << "\n";
     }
     for (const Water& w : waters_) {
@@ -4312,6 +4343,12 @@ bool Network::Load(const std::wstring& path) {
                                                                 p.tunnelWall = Untoken(tw);
                                                                 p.tunnelRoof = Untoken(tr);
                                                                 p.tunnelPortal = Untoken(tp);
+                                                                int mount = 0;
+                                                                float poleHeight = 4.0f;
+                                                                if (line >> mount >> poleHeight) {
+                                                                    p.poleMount = std::clamp(mount, 0, 1);
+                                                                    p.poleHeight = std::clamp(poleHeight, 0.0f, 30.0f);
+                                                                }
                                                             }
                                                         }
                                                     }

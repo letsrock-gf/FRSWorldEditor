@@ -56,6 +56,11 @@ struct RoadProfile {
     int   poleSides   = 0;        // 0 right, 1 left, 2 both, 3 alternating, 4 on the median
     float poleInset   = 0.8f;     // in from the outer edge (on the sidewalk), or out from the road edge
     float poleTurn    = 0.0f;     // degrees added to the pole's heading, which faces the road
+    // 1: a wall light, put on the wall beside the road (the tunnel's, else the
+    // road's wall, else `poleInset` past the edge), `poleHeight` over the road,
+    // facing it, with no post of collision.
+    int   poleMount   = 0;        // 0 on the ground, 1 on the wall
+    float poleHeight  = 4.0f;     // a wall light's height over the road
 
     // The light baked into the vertex colours, worked out from the poles the
     // way the game's own roads are lit: a dim night ambient everywhere and a
@@ -290,6 +295,8 @@ struct Pole {
     bool  underRoof = false;
     Vec3  along{ 1.0f, 0.0f, 0.0f };
     float across = 1e30f;
+    // On a wall (RoadProfile::poleMount 1): no post of collision round it.
+    bool  onWall = false;
     // A zoned building, not a light: where it stands, for the overlay.
     bool  building = false;
     Vec3  corners[4];
