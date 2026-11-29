@@ -265,7 +265,7 @@ u32 ContainerNumber(const std::vector<u8>& bytes, u64 streamOffset, u32 number) 
 }
 
 // An empty 0x34027 chunk for container `container` at the end of a section
-// file that has none (Bayview's). Shipped files have it last (584 of 673), its
+// file that has none (a converted one). Shipped files have it last (584 of 673), its
 // two header words 11 (the game links the pack there), then i16 container,
 // i16 count, 4 zero bytes. The chunk starts 16-aligned, after a padding chunk
 // (id 0) when the file does not end so.
@@ -364,7 +364,7 @@ constexpr size_t kTreeStack = 64;
 void GrowUp(std::vector<u8>& nodes, int at, const Aabb& box) {
     const size_t count = nodes.size() / kNodeSize;
     // Up to the root, however deep: a guard of 64 left the nodes above the 64th smaller than their children
-    // (7 in Bayview's section 1927), and the game culled a road with the node it did not fit in whenever the
+    // (7 in the added section 1927), and the game culled a road with the node it did not fit in whenever the
     // camera looked down (Gui 25/11). `count` steps still stop a loop.
     for (size_t guard = 0; guard <= count; ++guard) {
         u8* grown = nodes.data() + (size_t)at * kNodeSize;

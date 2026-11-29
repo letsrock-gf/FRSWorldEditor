@@ -3054,7 +3054,7 @@ void MainWindow::OpenRegion(std::wstring region) {
 // --- undo -----------------------------------------------------------------------
 
 // What the object edits of every section hash to, read in place: TrackEdits asks this every time, and a
-// snapshot (a copy of every placement, 43 000 of them with Bayview) is only taken when it differs.
+// snapshot (a copy of every placement, 43 000 of them with an added map) is only taken when it differs.
 static u64 EditHashOf(const nfs::World& world) {
     u64 hash = 1469598103934665603ull;
     auto mix = [&hash](const void* data, size_t size) {
@@ -3313,7 +3313,7 @@ void MainWindow::ReplaceTexture(u32 hash, bool restore, const std::wstring& imag
         }
 
         std::wstring error;
-        // A texture the editor made (an X line: Bayview's, an imported model's) is in no shipped file:
+        // A texture the editor made (an X line: a converted map's, an imported model's) is in no shipped file:
         // it takes the new image as its own, at the image's size up to 2048.
         if (const nfs::World::NewTexture* made = io::NewTextureOf(*world_, hash);
             made && made->header.empty() && !made->fromCar) {
@@ -3613,7 +3613,7 @@ void MainWindow::PopulateSectionTree() {
     {
         HTREEITEM branch = insert(TVI_ROOT, L"My objects", kMineBranchItem);
         size_t shown = 0;
-        // Counted once for all: with Bayview there are 7 600 models and 43 000 placements.
+        // Counted once for all: with an added map there are 7 600 models and 43 000 placements.
         std::unordered_map<u32, size_t> placedOf;
         for (const auto& section : loaded)
             for (const auto& placement : section->placements) ++placedOf[placement.instance.modelHash];

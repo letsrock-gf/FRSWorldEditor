@@ -876,7 +876,7 @@ static bool HasModelToBuildFrom(const LoadedSection& section) {
 
 size_t World::SectionForPlacement(const Vec3& point) const {
     // The game draws a section only where a zone lists it: when a zone claims the point, only the sections it
-    // loads there count. Without that, a placement moved into Bayview (sections 1900.. all share the centre
+    // loads there count. Without that, a placement moved into an added area (sections 1900.. all share the centre
     // -3418,-552) went to B472, the nearest centre, which zone 1102 never loads: not drawn in game (23/11).
     const std::vector<size_t> shown = SectionsLoadedThroughout({ point });
     for (const bool onlyShown : { true, false }) {

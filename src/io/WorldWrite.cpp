@@ -1527,7 +1527,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     // game's files are still as they were, instead of leaving some written
     // beside a section table and an edit list that do not know of them.
     // The second time writes what the first built (kept in memory, 1.4 GB with
-    // Bayview): building it all again was half of a save's time (24/11).
+    // a whole added map): building it all again was half of a save's time (24/11).
     const size_t sectionCount = world.Loaded().size();
     enum : char { kLeft, kPutBack, kBuilt };
     std::vector<char> fate(sectionCount, kLeft);

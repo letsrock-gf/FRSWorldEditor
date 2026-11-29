@@ -149,7 +149,7 @@ void CollisionPack::GroundHeightsAt(const Vec3& point, float reach, std::vector<
         for (float h : out) known |= std::fabs(h - z) < 0.5f;
         if (!known) out.push_back(z);
     };
-    // Every barrier end scanning every polygon took 107 s for NFS World with Bayview (831 000 polygons,
+    // Every barrier end scanning every polygon took 107 s for NFS World with an added map (831 000 polygons,
     // 24/11): while ResolveBarriers runs, only the polygons of the point's cell are looked at. Same result.
     if (!groundCells_.empty() && reach <= kCellMargin) {
         const auto cell = groundCells_.find(CellKey((long long)std::floor(point.x / kCellSize), (long long)std::floor(point.y / kCellSize)));

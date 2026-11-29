@@ -1710,15 +1710,15 @@ u32 SoleTexture(const nfs::World& world, u32 pack) {
 }
 
 // A texture the editor made or copied goes beside the texture it copies (`like`), into that texture's packs. For a
-// model in Bayview those can be packs of Palmont no zone loads with it (like 10BD9B5D lives only in W121, never
-// loaded with B907/B910: the Golf drew without its texture, 23/11; ~75 copies for Bayview models the same). Each
-// zone of Bayview loads the Y packs of its own band and the two beside it, so a section's own band is the safe home:
+// model in an added area those can be packs no zone there loads (like 10BD9B5D lives only in W121, never
+// loaded with B907/B910: the Golf drew without its texture, 23/11; ~75 copies the same). Each
+// zone of such an area loads the Y packs of its own band and the two beside it, so a section's own band is the safe home:
 // a texture goes, besides where it is, beside a texture only that pack holds (moreLikes), one pack per section left
 // without it -- in practice one per band. Done on every save; nothing of it goes into the list.
 void HostTexturesAlongside(nfs::World& world) {
     std::map<u32, std::vector<u32>> unserved;   // texture -> the sections drawing it that load none of its packs
     // Each texture is judged once per section and its hosts read once: the same model and texture come up
-    // thousands of times (this loop alone was 45 s of a save with Bayview, 24/11). Nothing here changes a host.
+    // thousands of times (this loop alone was 45 s of a save with a whole added map, 24/11). Nothing here changes a host.
     const ULONGLONG from = ::GetTickCount64();
     std::unordered_map<u32, std::vector<u32>> hostsOf;
     std::unordered_set<u32> judged, seenModels;

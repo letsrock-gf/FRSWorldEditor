@@ -577,7 +577,7 @@ name}`, names `BARRIERS_<race>` and `PLAYER_BARRIERS_<race>`; the counts match
 the polygons carrying each index). The game switches a group on only in the
 races that name it, so in free roam those polygons do not exist -- 97% of them
 stand on an `XO_TRACKBARRIER*` placement. Anything the editor creates for free
-roam must carry 0. (Found converting Bayview to Underground 1, where nothing
+roam must carry 0. (Found converting an Underground 2 map to Underground 1, where nothing
 switched them off and they became invisible walls everywhere.)
 
 **Surface (byte 2).** An index into SPEED2's surface table at `0x800EE0`

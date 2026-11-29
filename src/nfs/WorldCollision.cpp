@@ -268,7 +268,7 @@ bool RebuildArticle(ByteSpan article, const std::vector<bool>& drop, std::vector
                     const std::vector<u32>& newSurfaces = {}) {
     // Added strips go highest first (strip centre y, collision axes). A wheel takes the FIRST face of its list
     // that lies under it or at most 1 m above (nfsw.exe 0x6dcbc0, flag +0x2d bit 2 clear), however far under:
-    // with a road and the street 30 m below in one article, Bayview's wheels took the street (Frida 24/11:
+    // with a road and the street 30 m below in one article, the wheels took the street (Frida 24/11:
     // wheels at y 186.4 on face y 156.97) and the car sank, floated, stuck or flipped on ramps and hills.
     // Highest first, a deck more than 1 m over the wheel is passed and the next face is the one under it.
     std::vector<u8> newStrips(unsortedStrips);
@@ -641,7 +641,7 @@ bool RewriteWorldCollision(ByteSpan whole, const CollisionPack& pack, const std:
                 local[k] = { shift.x - primitives[k].y, primitives[k].z + shift.y, primitives[k].x + shift.z };
                 // On the 1/128 grid the game reads vertices in: neighbours then share their corners exactly. Each
                 // one-triangle strip rounded its corners about its own centre, which left cracks between
-                // triangles that a wheel fell through onto the ground under a ramp (Bayview 24/11).
+                // triangles that a wheel fell through onto the ground under a ramp (24/11).
                 for (float* v : { &local[k].x, &local[k].y, &local[k].z }) *v = std::round(*v * 128.0f) / 128.0f;
                 tall = std::max(tall, std::fabs(local[k].y) + 0.01f);
                 around = std::max(around, std::hypot(local[k].x, local[k].z) + 0.01f);
@@ -719,7 +719,7 @@ bool RewriteWorldCollision(ByteSpan whole, const CollisionPack& pack, const std:
                 Vec3 a = local[k], b = local[k + 1], c = local[k + 2];
                 // No area on the 1/128 grid (one point, or three in a line): never written. nfsw.exe's point-in-face
                 // test (0x6dcbc0) takes a one-point face as holding every point, and a wheel that cached one rode its
-                // height as an endless flat plane: the car floated down a slope and sank into the sidewalk (Bayview
+                // height as an endless flat plane: the car floated down a slope and sank into the sidewalk (at
                 // -3373 728 -> -3425 673, Gui 25/11; 238 such faces, 8 267 with no area).
                 {
                     const Vec3 u = b - a, w = c - a;
@@ -1079,7 +1079,7 @@ bool RewriteWorldCollision(ByteSpan whole, const CollisionPack& pack, const std:
             const u32 section = data.read<u32>(4);
             // Highest clusters first: a wheel takes the first face under it in the order the game gathers
             // instances (index order within a grid cell), so a road deck whose instance came after the ground
-            // 9 m below lost the wheel to that ground at every change of triangle (Bayview 25/11, -3063 940).
+            // 9 m below lost the wheel to that ground at every change of triangle (25/11, at -3063 940).
             {
                 auto top = [&](const std::vector<size_t>& cl) {
                     float t = -1e30f;
