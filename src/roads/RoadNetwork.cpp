@@ -818,7 +818,8 @@ void Bank(const RoadProfile& p, const Curve& curve, std::vector<Station>& statio
 // A wall built of a game model: the model stood along the edge every
 // `wallModelSpacing`, each turned along the road there. Returned as poles
 // without a lamp, so they draw and bake as the street lights do.
-void PlaceWallModels(const Segment& segment, const std::vector<Station>& stations, std::vector<Pole>& out) {
+void PlaceWallModels(const Segment& segment, const std::vector<Station>& stations, const StretchTaper& taper,
+                     std::vector<Pole>& out) {
     const RoadProfile& p = segment.profile;
     if (p.wallStyle != 2 || p.wallModel.empty() || p.wallModelSpacing < 0.5f || stations.size() < 2) return;
     const float total = stations.back().distance;
@@ -838,7 +839,7 @@ void PlaceWallModels(const Segment& segment, const std::vector<Station>& station
             Pole piece;
             piece.model = p.wallModel;
             piece.segment = segment.id;
-            piece.position = s.At(p.Edge(side) * side, p.Walk(side) ? p.sidewalkHeight : 0.0f);
+            piece.position = s.At(TaperRemap(p, taper, at, p.Edge(side) * side), p.Walk(side) ? p.sidewalkHeight : 0.0f);
             piece.heading = Degrees(std::atan2(forward.y, forward.x)) + p.wallModelTurn + (side < 0 ? 180.0f : 0.0f);
             piece.lamp = piece.position;
             piece.radius = 1.0f;
@@ -1562,7 +1563,10 @@ void BuildTunnel(const Segment& s, const std::vector<Station>& stations, bool po
     }
 }
 
-void PlacePoles(const Segment& segment, const std::vector<Station>& stations, std::vector<Pole>& out) {
+// Across the road after its tapers (TaperRemap), as its kerbs and walls are built: a light stays on its wall
+// or sidewalk where the road narrows or slides to meet the next one.
+void PlacePoles(const Segment& segment, const std::vector<Station>& stations, const StretchTaper& taper,
+                std::vector<Pole>& out) {
     const RoadProfile& p = segment.profile;
     if (p.poleModel.empty() || p.poleSpacing < 2.0f || stations.size() < 2) return;
     const float total = stations.back().distance;
@@ -1584,7 +1588,7 @@ void PlacePoles(const Segment& segment, const std::vector<Station>& stations, st
             Pole pole;
             pole.model = p.poleModel;
             pole.segment = segment.id;
-            const float x = p.MedianLeft() + p.MedianWidth() * 0.5f;
+            const float x = TaperRemap(p, taper, at, p.MedianLeft() + p.MedianWidth() * 0.5f);
             const float raised = p.medianType >= 2 && p.medianType <= 3 ? p.medianHeight : 0.0f;
             pole.position = point + right * (x * std::cos(bank)) + Vec3{ 0.0f, 0.0f, x * std::sin(bank) + raised };
             pole.heading = Degrees(std::atan2(right.y, right.x)) + p.poleTurn;
@@ -1615,6 +1619,15 @@ void PlacePoles(const Segment& segment, const std::vector<Station>& stations, st
                     const float spring = std::min(height * 0.55f, height - 1.0f);
                     const float rise = p.tunnelShape == 1 ? 0.0f : std::clamp((h - spring) / (height - spring), 0.0f, 0.95f);
                     lateral = (h > spring && p.tunnelShape != 1 ? half * std::sqrt(1.0f - rise * rise) : half) - 0.05f;
+                } else {
+                    // The road's wall: none here (skipped or lowered away towards a road without one) = no light.
+                    if ((side < 0 ? p.wallLeft : p.wallRight) &&
+                        (!taper.WallAt(side, at, at) || taper.WallClosed(side, at) > 0.5f))
+                        continue;
+                    lateral = TaperRemap(p, taper, at, lateral * (float)side) * (float)side;
+                    // 5 cm off the wall, as in a tunnel: a flare face lying 1 cm in front of the model's back
+                    // fights the wall for depth.
+                    if (side < 0 ? p.wallLeft : p.wallRight) lateral -= 0.05f;
                 }
                 Pole pole;
                 pole.model = p.poleModel;
@@ -1633,8 +1646,8 @@ void PlacePoles(const Segment& segment, const std::vector<Station>& stations, st
                 out.push_back(pole);
                 continue;
             }
-            const float lateral = p.Walk(side) ? std::max(p.HalfRoad(), p.Edge(side) - p.poleInset)
-                                               : p.HalfRoad() + p.poleInset;
+            const float lateral = TaperRemap(p, taper, at, (p.Walk(side) ? std::max(p.HalfRoad(), p.Edge(side) - p.poleInset)
+                                                                         : p.HalfRoad() + p.poleInset) * (float)side) * (float)side;
             Pole pole;
             pole.model = p.poleModel;
             pole.segment = segment.id;
@@ -3240,31 +3253,6 @@ std::vector<MeshPiece> Network::BuildMesh(std::vector<Pole>* polesOut) const {
             };
             Bank(s.profile, curve, stations, eases(s.a), eases(s.b));
         }
-        const size_t polesBefore = poles.size();
-        PlacePoles(s, stations, poles);
-        // A pole is solid: a post of collision round each, which the game's
-        // own model does not bring when it is placed.
-        {
-            MeshPiece posts;
-            char postsName[64];
-            std::snprintf(postsName, sizeof(postsName), "ROAD_L%u", s.id);
-            posts.name = postsName;
-            posts.segment = s.id;
-            for (size_t k = polesBefore; k < poles.size(); ++k) {
-                if (poles[k].onWall) continue;
-                const Vec3 c = poles[k].position;
-                const float w = 0.25f;
-                CollisionWall post;
-                post.barrier = false;
-                post.height = 6.0f;
-                post.surface = kSurfaceWall;
-                post.points = { { c.x - w, c.y - w, c.z }, { c.x + w, c.y - w, c.z }, { c.x + w, c.y + w, c.z },
-                                { c.x - w, c.y + w, c.z }, { c.x - w, c.y - w, c.z } };
-                posts.walls.push_back(std::move(post));
-            }
-            if (!posts.walls.empty()) pieces.push_back(std::move(posts));
-        }
-        PlaceWallModels(s, stations, poles);
         if (s.profile.tunnel) {
             // An end is a portal when the road leaves the tunnel there.
             const auto portalAt = [&](u32 nodeId) {
@@ -3517,6 +3505,32 @@ std::vector<MeshPiece> Network::BuildMesh(std::vector<Pole>* polesOut) const {
                     taper.wallSkip[end][k] = std::clamp(taper.wallSkip[end][k] + extra, 0.0f, total * 0.5f);
             }
         wallSkips[s.id] = { taper.wallSkip[0][0], taper.wallSkip[0][1], taper.wallSkip[1][0], taper.wallSkip[1][1] };
+        // The street lights and wall models once the tapers are known, on the edges as built.
+        const size_t polesBefore = poles.size();
+        PlacePoles(s, stations, taper, poles);
+        // A pole is solid: a post of collision round each, which the game's
+        // own model does not bring when it is placed.
+        {
+            MeshPiece posts;
+            char postsName[64];
+            std::snprintf(postsName, sizeof(postsName), "ROAD_L%u", s.id);
+            posts.name = postsName;
+            posts.segment = s.id;
+            for (size_t k = polesBefore; k < poles.size(); ++k) {
+                if (poles[k].onWall) continue;
+                const Vec3 c = poles[k].position;
+                const float w = 0.25f;
+                CollisionWall post;
+                post.barrier = false;
+                post.height = 6.0f;
+                post.surface = kSurfaceWall;
+                post.points = { { c.x - w, c.y - w, c.z }, { c.x + w, c.y - w, c.z }, { c.x + w, c.y + w, c.z },
+                                { c.x - w, c.y + w, c.z }, { c.x - w, c.y - w, c.z } };
+                posts.walls.push_back(std::move(post));
+            }
+            if (!posts.walls.empty()) pieces.push_back(std::move(posts));
+        }
+        PlaceWallModels(s, stations, taper, poles);
         const int count = std::max(1, (int)std::ceil(total / kPieceLength));
         size_t first = 0;
         PlaceCatsEyes(s.profile, stations, taper, poles);

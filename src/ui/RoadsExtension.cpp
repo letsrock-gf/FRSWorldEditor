@@ -2252,28 +2252,38 @@ public:
         if (!visible_) return;
         Rebuild();
         RelightNatives();
-        // The street lights, drawn as the world's own models are.
-        for (const roads::Pole& pole : poles_) {
-            const GpuSection* gpu = nullptr;
-            const GpuObject* object = nullptr;
-            if (!renderer.FindGpuModel(TextureHash(pole.model), gpu, object)) continue;
-            renderer.BeginModels(device, *gpu);
-            const D3DMATRIX world = ToD3DMatrix(PoleTransform(pole));
-            device->SetTransform(D3DTS_WORLD, &world);
-            renderer.DrawModel(device, *object, false);
-        }
-        if (batches_.empty() && terrainBatches_.empty() && faceRemainder_.empty()) return;
-        renderer.BeginUserMesh(device);
-        const auto draw = [&](const DrawBatch& batch) {
-            renderer.BindUserTexture(device, batch.texture);
-            device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, (UINT)batch.vertices.size(),
-                                           (UINT)(batch.indices.size() / 3), batch.indices.data(), D3DFMT_INDEX16,
-                                           batch.vertices.data(), sizeof(nfs::SolidVertex));
+        // The street lights, drawn as the world's own models are: their solid faces first, their translucent ones (a
+        // wall light's flare) last, over the roads and walls -- they write no depth, so a wall drawn after them
+        // would paint them out.
+        const auto drawPoles = [&](bool translucent) {
+            for (const roads::Pole& pole : poles_) {
+                const GpuSection* gpu = nullptr;
+                const GpuObject* object = nullptr;
+                if (!renderer.FindGpuModel(TextureHash(pole.model), gpu, object)) continue;
+                renderer.BeginModels(device, *gpu);
+                const D3DMATRIX world = ToD3DMatrix(PoleTransform(pole));
+                device->SetTransform(D3DTS_WORLD, &world);
+                renderer.DrawModel(device, *object, translucent);
+            }
         };
-        for (const DrawBatch& batch : batches_) draw(batch);
-        for (const DrawBatch& batch : faceRemainder_) draw(batch);
-        for (const auto& [id, list] : terrainBatches_)
-            for (const DrawBatch& batch : list) draw(batch);
+        drawPoles(false);
+        if (!batches_.empty() || !terrainBatches_.empty() || !faceRemainder_.empty()) {
+            renderer.BeginUserMesh(device);
+            const auto draw = [&](const DrawBatch& batch) {
+                renderer.BindUserTexture(device, batch.texture);
+                device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, (UINT)batch.vertices.size(),
+                                               (UINT)(batch.indices.size() / 3), batch.indices.data(), D3DFMT_INDEX16,
+                                               batch.vertices.data(), sizeof(nfs::SolidVertex));
+            };
+            for (const DrawBatch& batch : batches_) draw(batch);
+            for (const DrawBatch& batch : faceRemainder_) draw(batch);
+            for (const auto& [id, list] : terrainBatches_)
+                for (const DrawBatch& batch : list) draw(batch);
+        }
+        if (poles_.empty()) return;
+        renderer.BeginTranslucentModels(device);
+        drawPoles(true);
+        renderer.EndTranslucentModels(device);
     }
 
     void DrawOverlay(IDirect3DDevice9* device, const Camera& camera, WorldRenderer& renderer) override;
