@@ -320,11 +320,15 @@ void CollisionPack::BarrierEnds(const CollisionPolygon& barrier, float& za, floa
     // the layer under each end nearest that height: by levelness alone a deck's
     // edge over a crossing road fell to the road below.
     const float hintA = a.z, hintB = b.z;
-    if (hintA != 0.0f && hintB != 0.0f && !under[0].empty() && !under[1].empty()) {
-        za = under[0].front();
-        zb = under[1].front();
+    if (hintA != 0.0f && hintB != 0.0f) {
+        za = under[0].empty() ? hintA : under[0].front();
+        zb = under[1].empty() ? hintB : under[1].front();
         for (float h : under[0]) if (std::fabs(h - hintA) < std::fabs(za - hintA)) za = h;
         for (float h : under[1]) if (std::fabs(h - hintB) < std::fabs(zb - hintB)) zb = h;
+        // An end whose ground at that height stops short of it (a pillar, a gap) keeps the height:
+        // the nearest other layer stood it on the deck above or the road below (29/11, diagonal walls).
+        if (std::fabs(za - hintA) > 1.0f) za = hintA;
+        if (std::fabs(zb - hintB) > 1.0f) zb = hintB;
     } else if (!under[0].empty() && !under[1].empty()) {
         float best = 1e30f;
         for (float ha : under[0])
