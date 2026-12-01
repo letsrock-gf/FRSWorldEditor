@@ -1025,6 +1025,18 @@ bool ReadKeptObj(const std::wstring& path, std::vector<ObjMesh>& out, std::wstri
     return true;
 }
 
+// A new name for every kept file. The list on disk names the files of the last save; an import that wrote
+// over one of them broke that save once the editor closed unsaved (NEW_57D46CB8.obj named texture D5AE1210,
+// which only the unsaved list had, 01/12).
+// ponytail: older kept files stay behind; sweep the files no list names if the folder grows too much.
+std::wstring KeptName(const wchar_t* stem, u32 hash, const wchar_t* ext) {
+    FILETIME now{};
+    ::GetSystemTimeAsFileTime(&now);
+    wchar_t file[96];
+    ::_snwprintf_s(file, _TRUNCATE, L"%ls%08X-%08X%08X%ls", stem, hash, now.dwHighDateTime, now.dwLowDateTime, ext);
+    return file;
+}
+
 // A new model's object, from its kept OBJ: every material over a donor (see
 // WorldMesh.h), the vertices and triangles the OBJ's own.
 bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, const std::string& name, Node& out,
@@ -2010,11 +2022,9 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
         }
         const std::string name = NewTextureName(world, wanted);
         const u32 hash = StringHash(name);
-        wchar_t file[32];
-        ::_snwprintf_s(file, _TRUNCATE, L"NEW_%08X", hash);
         const size_t extAt = image.find_last_of(L'.');
-        const std::wstring kept = KeptTextureFolder(tracksFolder) + L"\\" + file +
-                                  (image.empty() ? L".bmp" : extAt == std::wstring::npos ? L".png" : image.substr(extAt));
+        const std::wstring kept = KeptTextureFolder(tracksFolder) + L"\\" +
+            KeptName(L"NEW_", hash, image.empty() ? L".bmp" : extAt == std::wstring::npos ? L".png" : image.substr(extAt).c_str());
         if (image.empty()) {
             const auto colour = diffuse.find(material);
             if (!WriteColourBmp(kept, colour == diffuse.end() ? 0xFFFFFFFFu : colour->second)) {
@@ -2041,9 +2051,7 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
                 error = L"material " + Widen(mesh.groups[g].material) + L": " + error;
                 return false;
             }
-        wchar_t file[32];
-        ::_snwprintf_s(file, _TRUNCATE, whole ? L"%08X_whole.obj" : L"NEW_%08X.obj", hash);
-        kept = folder + L"\\" + file;
+        kept = folder + L"\\" + KeptName(whole ? L"" : L"NEW_", hash, whole ? L"_whole.obj" : L".obj");
         FILE* f = nullptr;
         if (::_wfopen_s(&f, kept.c_str(), L"w") != 0 || !f) { error = L"could not write " + kept; return false; }
         std::fprintf(f, "# FRS World Editor: NFS World %s %s (%08X)\n", whole ? "mesh" : "new model", name.c_str(), hash);
@@ -2325,9 +2333,7 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
         const std::vector<u32>& source = mesh.sourcePositions;
 
         // Kept in the model's own space, so the list alone rebuilds it.
-        wchar_t file[32];
-        ::_snwprintf_s(file, _TRUNCATE, L"%08X.obj", hash);
-        const std::wstring kept = folder + L"\\" + file;
+        const std::wstring kept = folder + L"\\" + KeptName(L"", hash, L".obj");
         FILE* f = nullptr;
         if (::_wfopen_s(&f, kept.c_str(), L"w") != 0 || !f) {
             out.refused += L"  " + name + L": could not write " + kept + L"\n";
