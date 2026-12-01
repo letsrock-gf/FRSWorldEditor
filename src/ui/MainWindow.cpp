@@ -4038,6 +4038,7 @@ void MainWindow::SetStatusText(int part, const std::wstring& text) {
 }
 
 void MainWindow::UpdateStatusBar() {
+    if (world_) viewport_.GetRenderer().DropDeadPicks(*world_);
     const Camera& camera = viewport_.GetCamera();
     const Vec3 position = camera.Position();
 
@@ -4955,6 +4956,7 @@ void MainWindow::RevertWorldEditRows(const std::vector<size_t>& indices) {
 }
 
 void MainWindow::UpdateProperties() {
+    if (world_) viewport_.GetRenderer().DropDeadPicks(*world_);
     // The texture browser lists what the selection draws with, and the whole
     // region when nothing is selected.
     if (textures_.Handle()) {

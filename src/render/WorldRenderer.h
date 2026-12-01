@@ -348,6 +348,10 @@ public:
     // that is; 0, and the selection as it was, when nothing is selected.
     size_t SelectSameModel();
 
+    // A save or a bake that replaces a model the editor made frees the old one: picks
+    // of a freed model are dropped (they crashed the next properties update, 30/11).
+    void DropDeadPicks(const nfs::World& world);
+
     void ClearSelection() {
         selection_.clear(); collisionSelection_.clear();
         selectedOwner_ = nullptr; selectedExtra_ = -1;
@@ -682,6 +686,7 @@ private:
     Aabb        bounds_;
     RenderStats stats_;
     std::vector<PickResult> selection_;
+    u32 pickedModelsVersion_ = 0;
     std::vector<CollisionPick> collisionSelection_;
     std::vector<RenderExtension*> extensions_;
     const RenderExtension* selectedOwner_ = nullptr;

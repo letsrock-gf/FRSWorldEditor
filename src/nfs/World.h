@@ -304,6 +304,9 @@ public:
     void AddModel(size_t loadedIndex, SolidObject model);
     // Takes such a model out again.
     void RemoveModel(u32 hash);
+    // Changes whenever AddModel or RemoveModel frees a model: whoever keeps a
+    // SolidObject pointer (the selection) checks it again then.
+    u32 ModelsVersion() const { return modelsVersion_; }
 
     // Every distinct texture in the region, deduplicated by hash. A region
     // repeats textures across its packs, so the raw packs are not a useful list.
@@ -433,6 +436,7 @@ private:
     std::vector<std::unique_ptr<LoadedSection>> loaded_;
     std::unordered_map<u32, const SolidObject*>  modelsByHash_;
     std::unordered_map<u32, size_t>              modelHome_;
+    u32                                          modelsVersion_ = 0;
     std::unordered_set<u32>                      instancedHashes_;
     std::unordered_set<u64>                      placements_;
     size_t                                       instanceCount_ = 0;

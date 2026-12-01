@@ -1215,6 +1215,23 @@ bool WorldRenderer::ToggleSelection(const PickResult& selection) {
     return true;
 }
 
+void WorldRenderer::DropDeadPicks(const nfs::World& world) {
+    if (world.ModelsVersion() == pickedModelsVersion_) return;
+    pickedModelsVersion_ = world.ModelsVersion();
+    if (selection_.empty()) return;
+    std::unordered_set<const nfs::SolidObject*> live;
+    for (const auto& section : world.Loaded())
+        for (const nfs::SolidList& list : section->solidLists)
+            for (const nfs::SolidObject& object : list.objects) live.insert(&object);
+    const size_t before = selection_.size();
+    // Picks of a model from outside the region belong to an extension's copy, not to the world.
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [&](const PickResult& pick) {
+        return pick.gpuSection < kForeignSection && pick.object && !live.count(pick.object);
+    }), selection_.end());
+    if (selection_.size() != before)
+        LOG_INFO("selection: %zu picks of replaced models dropped", before - selection_.size());
+}
+
 size_t WorldRenderer::SelectSameModel() {
     if (selection_.empty() || !selection_.front().object) return 0;
     // By name: each section's file holds its own copy of a model it uses.

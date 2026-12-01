@@ -966,6 +966,7 @@ void World::RemoveModel(u32 hash) {
         });
         if (gone == lists.end()) continue;
         lists.erase(gone, lists.end());
+        ++modelsVersion_;
         modelsByHash_.erase(hash);
         modelHome_.erase(hash);
     }

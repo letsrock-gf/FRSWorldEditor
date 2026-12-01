@@ -554,6 +554,11 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         while (reader.Next(chunk)) gridHere = gridHere || chunk.id == kChunkWorldCollisionGrid;
     }
     if (!gridHere) nextArticleId = std::max(nextArticleId, foreignArticleId);
+    // The first pass only learns which added ground goes to another pack; when no other pack sends a pack ground
+    // and its article numbers start where they did, the second pass would build the same bytes again (13-20 s for
+    // each section of an added map, half of a save, 30/11): it takes this pass's instead.
+    struct Built { u32 firstId, nextId; size_t skipped; std::vector<u8> payload, placed; std::vector<nfs::GridEntry> boxes; };
+    std::map<const u8*, Built> firstPass;
     {
         nfs::ChunkReader reader(ByteSpan{ bytes.data(), bytes.size() }, loaded.info->streamOffset);
         nfs::Chunk chunk;
@@ -561,16 +566,16 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
             if (chunk.id != nfs::kChunkWorldCollisionPack) continue;
             const auto edit = editOf(numberOf(chunk));
             if (edit == edits.end()) continue;
-            size_t skipped = 0;
-            std::vector<u8> scratch, placed;
-            u32 scratchId = nextArticleId;
-            if (!nfs::RewriteWorldCollision(chunk.raw, *edit->pack, edit->cuts, edit->adds, skipped, scratch, error,
-                                            {}, &placed, nullptr, stretch ? nullptr : &scratchId))
+            Built pass{ nextArticleId, nextArticleId, 0, {}, {}, {} };
+            if (!nfs::RewriteWorldCollision(chunk.raw, *edit->pack, edit->cuts, edit->adds, pass.skipped,
+                                            pass.payload, error, {}, &pass.placed, &pass.boxes,
+                                            stretch ? nullptr : &pass.nextId))
                 return false;
             // 3: far ground in an instance of its own; never cut into other packs' boxes.
             for (size_t i = 0; i < edit->adds.size(); ++i)
-                if (!edit->adds[i].barrier && placed[i] != 2 && placed[i] != 3)
-                    spill.push_back({ edit->pack->sectionNumber, edit->adds[i], placed[i] });
+                if (!edit->adds[i].barrier && pass.placed[i] != 2 && pass.placed[i] != 3)
+                    spill.push_back({ edit->pack->sectionNumber, edit->adds[i], pass.placed[i] });
+            firstPass.emplace(chunk.raw.data, std::move(pass));
         }
     }
 
@@ -600,9 +605,17 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         std::vector<u8> placed;
         std::vector<nfs::GridEntry> boxes;
         const bool own = edit != edits.end();
-        if (!nfs::RewriteWorldCollision(chunk.raw, own ? *edit->pack : bare, own ? edit->cuts : none,
-                                        own ? edit->adds : nothing, skipped, splice.payload, error, foreign, &placed,
-                                        &boxes, stretch ? nullptr : &nextArticleId))
+        const auto reuse = firstPass.find(chunk.raw.data);
+        if (own && foreign.empty() && reuse != firstPass.end() && (stretch || reuse->second.firstId == nextArticleId)) {
+            Built& pass = reuse->second;
+            skipped = pass.skipped;
+            splice.payload = std::move(pass.payload);
+            placed = std::move(pass.placed);
+            boxes = std::move(pass.boxes);
+            if (!stretch) nextArticleId = pass.nextId;
+        } else if (!nfs::RewriteWorldCollision(chunk.raw, own ? *edit->pack : bare, own ? edit->cuts : none,
+                                               own ? edit->adds : nothing, skipped, splice.payload, error, foreign,
+                                               &placed, &boxes, stretch ? nullptr : &nextArticleId))
             return false;
         grown.insert(grown.end(), boxes.begin(), boxes.end());
         const size_t first = own ? edit->adds.size() : 0;

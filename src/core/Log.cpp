@@ -25,6 +25,11 @@ std::FILE* LogFile() {
         if (::GetModuleFileNameA(nullptr, path, MAX_PATH)) {
             if (char* slash = std::strrchr(path, '\\')) slash[1] = '\0';
             std::strncat(path, "FRSWorldEditor.log", MAX_PATH - std::strlen(path) - 1);
+            // The last run's log is kept beside it: after a crash the editor is opened again at once, and
+            // "w" wiped what the crash had logged (30/11).
+            std::string previous = path;
+            previous.replace(previous.size() - 4, 4, ".previous.log");
+            ::MoveFileExA(path, previous.c_str(), MOVEFILE_REPLACE_EXISTING);
             g_file = std::fopen(path, "w");
         }
     }
@@ -63,6 +68,10 @@ void Write(Level level, const char* format, ...) {
 
         line += '\n';
         if (std::FILE* file = LogFile()) {
+            // The time in the file only: it is what tells how long a save, a bake or a launch took.
+            SYSTEMTIME now{};
+            ::GetLocalTime(&now);
+            std::fprintf(file, "%02u:%02u:%02u.%03u ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
             std::fputs(line.c_str(), file);
             std::fflush(file);
         }
