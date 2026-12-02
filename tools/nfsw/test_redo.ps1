@@ -5,10 +5,11 @@
 #  A  object, road, collision, object; Ctrl+Z four times (each part in reverse order, everything as at the start);
 #     Ctrl+Y four times (each part in the original order, everything as after the edits); one more Ctrl+Y has
 #     nothing to redo; Ctrl+Z, a new road edit, Ctrl+Y has nothing to redo (a new edit ends the redo steps).
-#     Edit menu greying is read after each phase.
+#     The Edit menu's greying is logged by the state command after each phase.
 #  B  (editor started again) Roads > Bake, keep B1; Ctrl+Z, keep B2 (as before the bake); Ctrl+Y, keep B3, which
 #     must be B1 byte for byte, and the road file as after the bake.
 # Usage: test_redo.ps1 -Out <scratch folder> [-Exe <bin folder>] [-SkipBake]
+# (From a worktree outside the repository's usual place, set FRS_GAME_FOLDER to the game first: game.ps1 finds it.)
 param([Parameter(Mandatory = $true)][string]$Out, [string]$Exe = "$(Split-Path (Split-Path $PSScriptRoot))\build\bin\Release",
       [double]$X = 6642, [double]$Y = -1250, [double]$Z = 128.6, [double]$X2 = 6646, [double]$Y2 = -1282, [double]$Z2 = 128.1,
       [switch]$SkipBake)
@@ -20,15 +21,10 @@ using System.Runtime.InteropServices;
 public static class Rd {
     public delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder b, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetDlgItemTextW(IntPtr h, int id, System.Text.StringBuilder b, int n);
-    [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
-    [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr m);
-    [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr m, int i);
-    [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr m, uint id, uint flags);
     public static IntPtr MainOf(uint pid) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, l) => { uint owner; GetWindowThreadProcessId(h, out owner); if (owner != pid) return true;
@@ -45,18 +41,6 @@ public static class Rd {
             var t = new System.Text.StringBuilder(2048); GetDlgItemTextW(h, 0xFFFF, t, 2048);
             text = t.ToString(); PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); return false; }, IntPtr.Zero);
         return text;
-    }
-    // Edit > Undo and Edit > Redo as the menu shows them once the editor is told the menu opens (WM_INITMENUPOPUP).
-    public static string EditMenu(IntPtr main) {
-        IntPtr bar = GetMenu(main);
-        for (int i = 0; i < GetMenuItemCount(bar); ++i) {
-            IntPtr sub = GetSubMenu(bar, i);
-            if (sub == IntPtr.Zero || GetMenuState(sub, 40421, 0) == 0xFFFFFFFF) continue;
-            SendMessageW(main, 0x0117, sub, (IntPtr)i);
-            uint u = GetMenuState(sub, 40420, 0), r = GetMenuState(sub, 40421, 0);
-            return "undo " + ((u & 3) != 0 ? "grey" : "on") + ", redo " + ((r & 3) != 0 ? "grey" : "on");
-        }
-        return "no Edit menu";
     }
 }
 '@
@@ -97,6 +81,11 @@ function State {
     $c = if ((Last 'redo test: collision') -match 'collision (\d+) polygons, (\w+)') { "$($Matches[1]) $($Matches[2])" } else { '?' }
     $r = if ((Last 'redo test: roads') -match 'segments, (\w+)') { $Matches[1] } else { '?' }
     "objects $o | collision $c | roads $r"
+}
+# Edit > Undo and Edit > Redo as the menu would show them now: "undo on, redo grey".
+function Menu {
+    Run $stateCmd 'redo test: objects' 1 | Out-Null
+    if ((Last 'redo test: menu') -match 'menu (.*)$') { $Matches[1] } else { '?' }
 }
 # Ctrl+Z or Ctrl+Y through the Edit menu's command; returns which part took it ("undo: class X, stamp N").
 function Step([uint32]$id) {
@@ -162,14 +151,15 @@ try {
     if (-not (Start-Editor)) { "editor window not found"; return }
     $s0 = State
     "  start:      $s0"
-    "  menu:       $([Rd]::EditMenu($main))"
+    $menu = (Menu); "  menu:       $menu"
+    Check ($menu -eq 'undo grey, redo grey') 'at the start: Undo and Redo grey'
     Run $placeCmd 'redo test: placed|no object' | Out-Null
     Run $roadCmd 'redo test: road node' | Out-Null
     Run $collisionCmd 'redo test: collision square|no collision' | Out-Null
     Run $placeCmd 'redo test: placed|no object' | Out-Null
     $s4 = State
     "  4 edits:    $s4"
-    $menu = [Rd]::EditMenu($main); "  menu:       $menu"
+    $menu = (Menu); "  menu:       $menu"
     Check ($menu -eq 'undo on, redo grey') 'after the edits: Undo on, Redo grey'
     $order = @(1..4 | ForEach-Object { Step $undo })
     "  undone by:  $($order -join ', ')"
@@ -177,7 +167,7 @@ try {
     $su = State
     "  undone:     $su"
     Check ($su -eq $s0) 'after four Ctrl+Z everything is as at the start'
-    $menu = [Rd]::EditMenu($main); "  menu:       $menu"
+    $menu = (Menu); "  menu:       $menu"
     Check ($menu -like '*redo on') 'after undo: Redo on'
     $order = @(1..4 | ForEach-Object { Step $redo })
     "  redone by:  $($order -join ', ')"
@@ -186,7 +176,7 @@ try {
     "  redone:     $sr"
     Check ($sr -eq $s4) 'after four Ctrl+Y everything is as after the edits'
     Check ((Step $redo) -eq 'nothing to redo') 'a fifth Ctrl+Y has nothing to redo'
-    $menu = [Rd]::EditMenu($main); "  menu:       $menu"
+    $menu = (Menu); "  menu:       $menu"
     Check ($menu -eq 'undo on, redo grey') 'all redone: Redo grey'
     Step $undo | Out-Null
     Run $roadCmd 'redo test: road node' | Out-Null
@@ -212,7 +202,7 @@ try {
     Same 'B1' 'B3'
     $b1 = (Get-FileHash "$Out\B1\frs-original\L5RA-edits.txt").Hash; $b2 = if (Test-Path "$Out\B2\frs-original\L5RA-edits.txt") { (Get-FileHash "$Out\B2\frs-original\L5RA-edits.txt").Hash } else { 'none' }
     Check ($b1 -ne $b2) 'the undone bake (B2) differs from the bake (B1)'
-    $menu = [Rd]::EditMenu($main); "  menu:       $menu"
+    $menu = (Menu); "  menu:       $menu"
     Copy-Item $log "$Out\B.log"
 } finally {
     if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }

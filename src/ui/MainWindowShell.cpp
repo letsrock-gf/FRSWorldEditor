@@ -124,6 +124,11 @@ void MainWindow::DrawShellMenu(HMENU menu, bool top) {
         ImGui::PushID(i);
         if (info.hSubMenu) {
             if (ImGui::BeginMenu(label.c_str(), enabled)) {
+                // The menu holding Undo and Redo greys them as it opens, as
+                // WM_INITMENUPOPUP does for a native menu; asking every frame
+                // would hash every placement every frame.
+                if (ImGui::IsWindowAppearing() && ::GetMenuState(info.hSubMenu, ID_EDIT_REDO, MF_BYCOMMAND) != (UINT)-1)
+                    UpdateUndoMenu(info.hSubMenu);
                 DrawShellMenu(info.hSubMenu, false);
                 ImGui::EndMenu();
             }

@@ -3242,6 +3242,10 @@ bool MainWindow::TestRedoCommand(int id) {
     if (!std::getenv("FRS_TEST_REDO") || !world_) return false;
     if (id == undo::kTestStateCommand) {
         TrackEdits();
+        // The Edit menu as it would open now.
+        UpdateUndoMenu(menu_);
+        const auto shown = [this](UINT id) { return (::GetMenuState(menu_, id, MF_BYCOMMAND) & MF_GRAYED) ? "grey" : "on"; };
+        LOG_INFO("redo test: menu undo %s, redo %s", shown(ID_EDIT_UNDO), shown(ID_EDIT_REDO));
         LOG_INFO("redo test: objects %016llx, %zu to undo, %zu to redo", (unsigned long long)EditHashOf(*world_),
                  undo_.size(), redo_.size());
         return true;
