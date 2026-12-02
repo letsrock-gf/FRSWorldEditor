@@ -189,6 +189,9 @@
 #define ID_EDIT_REDO           40421
 #define ID_VIEW_CLIP           40422
 #define ID_CAMERA_FRAME_SEL    40423
+#define ID_GIZMO_PIVOT         40424   // switches between the two below (toolbar, the . key)
+#define ID_GIZMO_PIVOT_GROUP   40425
+#define ID_GIZMO_PIVOT_EACH    40426
 #define ID_VIEW_FRONT          40430
 #define ID_VIEW_BACK           40431
 #define ID_VIEW_RIGHT          40432

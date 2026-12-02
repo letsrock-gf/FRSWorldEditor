@@ -152,6 +152,18 @@ public:
     bool GizmoDragging() const { return gizmoActive_ != kGizmoNone; }
     // The pointer is over one of the gizmo's handles: a click there drags it.
     bool GizmoHot() const { return gizmoHot_ != kGizmoNone; }
+    // With several objects selected the gizmo moves them all. Rotate and scale
+    // turn and size them together about the centre of their origins (Group:
+    // their positions swing round it or spread from it), or each about its own
+    // origin, where it stays (Each). Move is the same in both.
+    enum class PivotMode { Group, Each };
+    void SetPivotMode(PivotMode mode) { pivotMode_ = mode; }
+    PivotMode GetPivotMode() const { return pivotMode_; }
+    // FRS_TEST_REDO only: one drag of the gizmo on the selection, sent to this
+    // window as mouse messages -- X arrow 5 m (move), Z ring 90 degrees with
+    // Ctrl (rotate), X box twice as far out with Ctrl (scale) -- let go with the
+    // button (end 0), Esc (1) or the right button (2).
+    bool TestGizmoDrag(int end);
 
     // Height of whatever is under `point`, ignoring the placement itself.
     bool GroundBelow(const Vec3& point, u32 loadedSection, int placement, float& height);
@@ -228,6 +240,9 @@ private:
     // ... and kGizmoNative on one of the map's own objects, which becomes an
     // editor placement the moment a drag begins (DetachNatives).
     static constexpr int kGizmoNative = -4;
+    // ... and kGizmoGroup on two or more movable objects (SelectedMovables):
+    // at their centre, or on the last selected one in PivotMode::Each.
+    static constexpr int kGizmoGroup = -5;
     bool GizmoTarget(u32& section, int& placement, Mat4& transform) const;
     static float PointHeading(const Mat4& transform);
     Mat4  gizmoNow_;                    // a point's transform as the drag left it
@@ -246,6 +261,9 @@ private:
     Vec2  gizmoPointer_;                // the pointer the object follows: slower than the mouse under Shift
     float gizmoAxisStart_ = 0.0f;       // where along the axis the grab began
     Vec3  gizmoPlaneStart_;             // where on the ground plane it began
+    PivotMode pivotMode_ = PivotMode::Group;
+    struct Moving { u32 section; int placement; Mat4 start; };
+    std::vector<Moving> gizmoGroup_;    // kGizmoGroup: every object the drag moves, as it began
     bool  flying_ = false;
     float flightTime_ = 0.0f, flightLength_ = 1.0f;
     Vec3  flightFrom_, flightTo_;
@@ -263,7 +281,6 @@ private:
     // Every selected placement moves together, about the group's pivot: the
     // centre of their positions.
     TransformMode transform_ = TransformMode::None;
-    struct Moving { u32 section; int placement; Mat4 start; };
     std::vector<Moving> moving_;
     Vec3  transformPivot_;
     Vec3  transformAnchor_;      // where the drag began, on the pivot's plane

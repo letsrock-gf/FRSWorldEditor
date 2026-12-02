@@ -8191,8 +8191,8 @@ private:
     void AddToolbarButton() {
         HWND toolbar = app_.Toolbar();
         if (!toolbar) return;
-        // After Scale, the last of the gizmo's three.
-        LRESULT at = ::SendMessageW(toolbar, TB_COMMANDTOINDEX, ID_GIZMO_SCALE, 0);
+        // After the gizmo's pivot switch, the last of its buttons.
+        LRESULT at = ::SendMessageW(toolbar, TB_COMMANDTOINDEX, ID_GIZMO_PIVOT, 0);
         at = at < 0 ? (LRESULT)::SendMessageW(toolbar, TB_BUTTONCOUNT, 0, 0) : at + 1;
         for (const auto& tool : kToolButtons) {
             TBBUTTON button{};
@@ -8226,6 +8226,10 @@ private:
         ::AppendMenuW(toolsMenu, MF_STRING, ID_GIZMO_MOVE, L"&Move\t1");
         ::AppendMenuW(toolsMenu, MF_STRING, ID_GIZMO_ROTATE, L"&Rotate\t2");
         ::AppendMenuW(toolsMenu, MF_STRING, ID_GIZMO_SCALE, L"&Scale\t3");
+        ::AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+        // What several selected objects rotate and scale about; the . key switches.
+        ::AppendMenuW(toolsMenu, MF_STRING, ID_GIZMO_PIVOT_GROUP, L"Pivot: &Group Centre\t.");
+        ::AppendMenuW(toolsMenu, MF_STRING, ID_GIZMO_PIVOT_EACH, L"Pivot: Each &Object\t.");
         ::AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(toolsMenu, MF_STRING, ID_ROAD_DRAW, L"&Roads (draw, curve, upgrade, bulldoze)\tCtrl+Shift+D");
         ::AppendMenuW(toolsMenu, MF_STRING, ID_ROAD_GRID, L"Street &Grid with Zoned Blocks\tCtrl+Shift+U");

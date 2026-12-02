@@ -1082,6 +1082,8 @@ void MainWindow::CreateToolbar() {
         { 4, ID_GIZMO_MOVE,   L"Move" },
         { 5, ID_GIZMO_ROTATE, L"Rotate" },
         { 6, ID_GIZMO_SCALE,  L"Scale" },
+        // What several selected objects rotate and scale about (the . key).
+        { I_IMAGENONE, ID_GIZMO_PIVOT, L"Pivot: Group Centre" },
     };
     std::vector<TBBUTTON> buttons;
     for (const auto& item : items) {
@@ -1370,6 +1372,25 @@ void MainWindow::OnCommand(int id, int notification, HWND control) {
                              : id == ID_GIZMO_ROTATE ? L"Gizmo: rotate -- drag a ring; Ctrl turns in 15 degree steps"
                                                      : L"Gizmo: scale -- drag a box out or in");
             break;
+
+        case ID_GIZMO_PIVOT:
+        case ID_GIZMO_PIVOT_GROUP:
+        case ID_GIZMO_PIVOT_EACH: {
+            const bool each = id == ID_GIZMO_PIVOT ? viewport_.GetPivotMode() == Viewport::PivotMode::Group
+                                                   : id == ID_GIZMO_PIVOT_EACH;
+            viewport_.SetPivotMode(each ? Viewport::PivotMode::Each : Viewport::PivotMode::Group);
+            TBBUTTONINFOW info{};
+            info.cbSize = sizeof(info);
+            info.dwMask = TBIF_TEXT;
+            info.pszText = (LPWSTR)(each ? L"Pivot: Each Object" : L"Pivot: Group Centre");
+            ::SendMessageW(toolbar_, TB_SETBUTTONINFOW, ID_GIZMO_PIVOT, (LPARAM)&info);
+            ::SendMessageW(toolbar_, TB_AUTOSIZE, 0, 0);
+            UpdateMenuChecks();
+            SetStatusText(2, each ? L"Pivot: each object -- several selected turn and scale each about its own origin, where it stays"
+                                  : L"Pivot: group centre -- several selected turn and scale together about the centre of the selection");
+            LOG_INFO("gizmo pivot: %s", each ? "each object" : "group centre");
+            break;
+        }
 
         case ID_FILE_OVERLAYS:
             ShowEditedMeshes();
@@ -3352,6 +3373,135 @@ bool MainWindow::TestRedoCommand(int id) {
         LOG_WARN("redo test: no texture could be replaced");
         return true;
     }
+    // The gizmo on several objects: three copies of a map object around it, then the copies or two of them and the
+    // map object, each logged as it stands.
+    static u32 gizmoSection = 0;
+    static int gizmoNative = -1;
+    static std::vector<std::pair<u32, int>> gizmoCopies;
+    if (id == undo::kTestGizmoPlaceCommand) {
+        const auto& loaded = world_->Loaded();
+        for (size_t s = 0; s < loaded.size(); ++s) {
+            const nfs::Scenery& scenery = loaded[s]->scenery;
+            if (world_->IsLibrary(*loaded[s])) continue;
+            for (size_t i = 0; i < scenery.instances.size(); ++i) {
+                const nfs::SceneryInstance& instance = scenery.instances[i];
+                const u32 hash = scenery.ModelHash(instance);
+                const nfs::SolidObject* model = hash ? world_->FindModel(hash) : nullptr;
+                if (!model || !loaded[s]->HoldsModel(hash) || !model->bounds.Valid()) continue;
+                // Something a metre or more across, its origin inside it (not baked where it stands), turned only
+                // about the vertical and unscaled.
+                const Aabb& b = model->bounds;
+                const Mat4& t = instance.transform;
+                if (b.max.x - b.min.x < 1.0f || b.max.y - b.min.y < 1.0f || b.max.z < 1.0f || b.min.x > 0.0f ||
+                    b.max.x < 0.0f || b.min.y > 0.0f || b.max.y < 0.0f || b.min.z > 0.5f || std::fabs(t.m[2][2] - 1.0f) > 1e-3f)
+                    continue;
+                const Vec3 base{ t.m[3][0], t.m[3][1], t.m[3][2] };
+                // Every pose the test gives the copies and the map object stays on this section's ground, so no
+                // drag hands one to another section (RehomePlacements), which would renumber it.
+                {
+                    const Vec3 sets[2][3] = { { base + Vec3{ 8.0f, 0.0f, 0.0f }, base + Vec3{ -5.0f, 7.0f, 0.0f },
+                                                base + Vec3{ 3.0f, -9.0f, 0.0f } },
+                                              { base + Vec3{ 8.0f, 0.0f, 0.0f }, base + Vec3{ -5.0f, 7.0f, 0.0f }, base } };
+                    bool stays = true;
+                    for (const auto& set : sets) {
+                        const Vec3 c = (set[0] + set[1] + set[2]) * (1.0f / 3.0f);
+                        for (const Vec3& p : set) {
+                            const Vec3 o = p - c;
+                            for (const Vec3& q : { p, p + Vec3{ 5.0f, 0.0f, 0.0f }, c + Vec3{ -o.y, o.x, 0.0f },
+                                                   c + Vec3{ o.y, -o.x, 0.0f }, c + o * 2.0f })
+                                stays = stays && world_->SectionForPlacement(q) == s;
+                        }
+                    }
+                    if (!stays) continue;
+                }
+                // Straight down (as far as the camera goes) over their centre.
+                Camera& camera = viewport_.GetCamera();
+                camera.SetYawPitch(Radians(90.0f), Radians(-89.0f));
+                camera.SetPosition(base + Vec3{ 2.0f, -2.0f / 3.0f, 0.0f } - camera.Forward() * 45.0f);
+                const Vec3 offsets[3] = { { 8.0f, 0.0f, 0.0f }, { -5.0f, 7.0f, 0.0f }, { 3.0f, -9.0f, 0.0f } };
+                gizmoCopies.clear();
+                for (const Vec3& offset : offsets) {
+                    PlaceModel(hash, false, s, base + offset);
+                    gizmoCopies.push_back({ (u32)s, (int)loaded[s]->placements.size() - 1 });
+                }
+                gizmoSection = (u32)s;
+                gizmoNative = (int)i;
+                viewport_.GetRenderer().SelectPlacements(gizmoCopies);
+                LOG_INFO("gizmo test: placed 3 copies of %s around map object %zu of loaded section %zu at %.1f %.1f %.1f, "
+                         "%zu selected", model->name.c_str(), i, s, base.x, base.y, base.z,
+                         viewport_.GetRenderer().Selection().size());
+                return true;
+            }
+        }
+        LOG_WARN("gizmo test: placed nothing: no map object to copy");
+        return true;
+    }
+    // The objects under test selected again (an undo clears the selection): the three copies, or the first two and
+    // then the map object Ctrl-clicked where it stands on screen, as a person adds it.
+    static bool gizmoMixed = false;
+    const auto selectGizmoSet = [&] {
+        if (gizmoCopies.size() < 3) return;
+        viewport_.GetRenderer().SelectPlacements(gizmoMixed ? std::vector<std::pair<u32, int>>{ gizmoCopies[0], gizmoCopies[1] }
+                                                            : gizmoCopies);
+        if (!gizmoMixed) return;
+        const nfs::SceneryInstance& instance = world_->Loaded()[gizmoSection]->scenery.instances[(size_t)gizmoNative];
+        const nfs::SolidObject* model = world_->FindModel(world_->Loaded()[gizmoSection]->scenery.ModelHash(instance));
+        if (!model) return;
+        // A pixel over its mesh: points spread over its box; a click that takes something else is clicked off again.
+        const Aabb& b = model->bounds;
+        for (int k = 0; k < 25; ++k) {
+            const float fx = 0.1f + 0.2f * (float)(k % 5), fy = 0.1f + 0.2f * (float)(k / 5);
+            const Vec3 at = instance.transform.TransformPoint({ b.min.x + (b.max.x - b.min.x) * fx,
+                                                               b.min.y + (b.max.y - b.min.y) * fy, b.max.z });
+            Vec2 pixel;
+            if (!GizmoProject(viewport_.ToolView(), at, pixel)) continue;
+            const int x = (int)std::lround(pixel.x), y = (int)std::lround(pixel.y);
+            const size_t before = viewport_.GetRenderer().Selection().size();
+            viewport_.PickAt(x, y, true, false);
+            const auto& now = viewport_.GetRenderer().Selection();
+            if (now.size() > before && now.back().IsNative() && now.back().loadedSection == gizmoSection &&
+                now.back().native == gizmoNative)
+                return;
+            if (now.size() != before) viewport_.PickAt(x, y, true, false);
+        }
+    };
+    if (id == undo::kTestGizmoMixedCommand) {
+        if (gizmoCopies.size() < 3 || gizmoNative < 0) { LOG_WARN("gizmo test: mixed: nothing placed"); return true; }
+        gizmoMixed = true;
+        selectGizmoSet();
+        size_t placed = 0, native = 0;
+        for (const PickResult& picked : viewport_.GetRenderer().Selection()) {
+            placed += picked.IsPlacement();
+            native += picked.IsNative() && picked.loadedSection == gizmoSection && picked.native == gizmoNative;
+        }
+        LOG_INFO("gizmo test: mixed selection %zu: %zu placed, %zu the map object", viewport_.GetRenderer().Selection().size(),
+                 placed, native);
+        return true;
+    }
+    if (id == undo::kTestGizmoStateCommand) {
+        selectGizmoSet();
+        std::string line;
+        std::vector<std::pair<u32, int>> set(gizmoCopies.begin(), gizmoCopies.begin() + (gizmoMixed ? 2 : gizmoCopies.size()));
+        if (gizmoMixed) set.push_back({ gizmoSection, NativeHandle(gizmoNative) });
+        const auto movables = viewport_.SelectedMovables();
+        if (movables != set) LOG_WARN("gizmo test: the selection is not the objects under test (%zu selected)", movables.size());
+        for (const auto& [s, handle] : set) {
+            Mat4 t;
+            if (!viewport_.MovableTransform(s, handle, t)) continue;
+            char one[128];
+            std::snprintf(one, sizeof(one), " | %.4f %.4f %.4f %.3f %.4f", t.m[3][0], t.m[3][1], t.m[3][2],
+                          Degrees(std::atan2(t.m[0][1], t.m[0][0])), Length(Vec3{ t.m[0][0], t.m[0][1], t.m[0][2] }));
+            line += one;
+        }
+        LOG_INFO("gizmo test: state %zu, pivot %s%s", set.size(),
+                 viewport_.GetPivotMode() == Viewport::PivotMode::Group ? "group" : "each", line.c_str());
+        return true;
+    }
+    if (id >= undo::kTestGizmoDragCommand && id <= undo::kTestGizmoDragCommand + 2) {
+        selectGizmoSet();
+        viewport_.TestGizmoDrag(id - undo::kTestGizmoDragCommand);
+        return true;
+    }
     if (id != undo::kTestPlaceCommand) return false;
     // A copy of the first object the region stores, 5 m east of it, placed the
     // way the Library places one: TrackEdits makes it a step.
@@ -4237,6 +4387,9 @@ void MainWindow::UpdateMenuChecks() {
     // The toolbar shows the same choice, whichever of the three made it.
     for (int id : { ID_GIZMO_MOVE, ID_GIZMO_ROTATE, ID_GIZMO_SCALE })
         ::SendMessageW(toolbar_, TB_CHECKBUTTON, id, MAKELPARAM(!otherTool && id == gizmoId, 0));
+    ::CheckMenuRadioItem(menu_, ID_GIZMO_PIVOT_GROUP, ID_GIZMO_PIVOT_EACH,
+                         viewport_.GetPivotMode() == Viewport::PivotMode::Each ? ID_GIZMO_PIVOT_EACH : ID_GIZMO_PIVOT_GROUP,
+                         MF_BYCOMMAND);
 
     const RenderMode mode = viewport_.GetRenderer().Mode();
     for (int id : { ID_VIEW_TEXTURED, ID_VIEW_UNLIT, ID_VIEW_VERTEX_COLOR, ID_VIEW_WIREFRAME })

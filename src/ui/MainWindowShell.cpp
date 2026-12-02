@@ -167,6 +167,8 @@ void MainWindow::DrawShellBars() {
                 if (text == game) return 0;
             for (const wchar_t* tool : { L"Move", L"Rotate", L"Scale", L"Roads", L"Grid", L"Trees", L"Terrain", L"Water" })
                 if (text == tool) return 1;
+            // The gizmo's pivot switch, beside Scale (MainWindow::CreateToolbar).
+            if (text.rfind(L"Pivot: ", 0) == 0) return 1;
             return 2;
         };
         bool first = true;

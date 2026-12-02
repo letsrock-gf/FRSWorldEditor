@@ -136,5 +136,11 @@ constexpr int kTestMarkerCommand    = 44905;   // a marker placed 10 m from the 
 constexpr int kTestMarkerMoveCommand= 44906;   // the last placed marker moved 3 m
 constexpr int kTestTextureCommand   = 44907;   // a texture replaced with FRS_TEST_REDO_IMAGE
 constexpr int kTestTexture2Command  = 44908;   // the same texture replaced with FRS_TEST_REDO_IMAGE2
+// The gizmo on several objects (tools\nfsw\test_gizmo_multi.ps1): "gizmo test: ..." lines.
+constexpr int kTestGizmoPlaceCommand = 44909;  // three copies of a map object around it, selected, seen from above
+constexpr int kTestGizmoStateCommand = 44910;  // each selected object's position, heading and scale
+constexpr int kTestGizmoDragCommand  = 44911;  // one gizmo drag in the current mode (Viewport::TestGizmoDrag), kept;
+                                               // +1 called off with Esc, +2 with the right button
+constexpr int kTestGizmoMixedCommand = 44914;  // the first two copies and the map object itself, Ctrl-clicked
 
 } // namespace undo

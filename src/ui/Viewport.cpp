@@ -1112,6 +1112,35 @@ bool Viewport::GizmoTarget(u32& section, int& placement, Mat4& transform) const 
         placement = kGizmoPoint;
         return true;
     }
+    // Several objects -- placed, the map's own, or both, as G moved them: the
+    // gizmo stands at the centre of their origins with the world's axes, or
+    // on the last one selected, with its own, when each turns on its own.
+    {
+        const auto movables = SelectedMovables();
+        if (movables.size() >= 2) {
+            Vec3 sum{};
+            size_t found = 0;
+            Mat4 last = Mat4::Identity();
+            for (const auto& [s, handle] : movables) {
+                if (!MovableTransform(s, handle, last)) continue;
+                sum += Vec3{ last.m[3][0], last.m[3][1], last.m[3][2] };
+                ++found;
+            }
+            if (found >= 2) {
+                transform = last;
+                if (pivotMode_ == PivotMode::Group) {
+                    const Vec3 centre = sum * (1.0f / (float)found);
+                    transform = Mat4::Identity();
+                    transform.m[3][0] = centre.x;
+                    transform.m[3][1] = centre.y;
+                    transform.m[3][2] = centre.z;
+                }
+                section = 0;
+                placement = kGizmoGroup;
+                return true;
+            }
+        }
+    }
     // NFS World: one of the map's own objects moves where it stands, and is
     // written to the game as a moved record (io/WorldWrite.cpp). Nothing is
     // detached, so its flags, its levels of detail and its place in the
@@ -1202,6 +1231,24 @@ bool Viewport::BeginGizmoDrag(int x, int y) {
                                    : !ClosestOnAxis(origin, GizmoAxis(handle), ray, gizmoAxisStart_))
             return false;
     }
+    if (placement == kGizmoGroup) {
+        // Underground 2: the map's own among them become placements first, as
+        // G made them; NFS World moves them where they stand (DetachNatives).
+        detached_.clear();
+        DetachNatives(true);
+        gizmoGroup_.clear();
+        for (const auto& [s, h] : SelectedMovables()) {
+            Mat4 start;
+            if (MovableTransform(s, h, start)) gizmoGroup_.push_back({ s, h, start });
+        }
+        if (gizmoGroup_.size() < 2) {
+            gizmoGroup_.clear();
+            CancelDetach();
+            return false;
+        }
+        LOG_INFO("gizmo: %zu objects, pivot %s", gizmoGroup_.size(),
+                 pivotMode_ == PivotMode::Group ? "group centre" : "each object");
+    }
     gizmoActive_ = handle;
     gizmoSection_ = section;
     gizmoPlacement_ = placement;
@@ -1237,6 +1284,10 @@ void Viewport::UpdateGizmoDrag(int x, int y, bool fine) {
     gizmoPointer_.y += ((float)y - gizmoMouseLast_.y) * pace;
     gizmoMouseLast_ = { (float)x, (float)y };
     const float pointerX = gizmoPointer_.x, pointerY = gizmoPointer_.y;
+    // What the drag does, for several objects to follow (kGizmoGroup).
+    Mat4 change = Mat4::Identity();
+    float scaleRatio = 1.0f;
+    int scaleAxis = -1;
 
     if (gizmoMode_ == GizmoMode::Move) {
         const Ray ray = RayThrough(pointerX, pointerY);
@@ -1247,8 +1298,9 @@ void Viewport::UpdateGizmoDrag(int x, int y, bool fine) {
             // triangle hit; over nothing it slides at its own height.
             if (gizmoPlacement_ >= 0 || IsNativeHandle(gizmoPlacement_))
                 renderer_.SetPickExclusion(gizmoSection_, gizmoPlacement_);
+            // Several objects slide at their height: the pick would land on them.
             PickResult hit;
-            const bool found = renderer_.Pick(ray, hit);
+            const bool found = gizmoPlacement_ != kGizmoGroup && renderer_.Pick(ray, hit);
             renderer_.SetPickExclusion(0, -1);
             if (found) {
                 position = ray.origin + ray.direction * hit.distance;
@@ -1318,7 +1370,6 @@ void Viewport::UpdateGizmoDrag(int x, int y, bool fine) {
         const float x0 = gizmoMouseStart_.x - centre.x, y0 = gizmoMouseStart_.y - centre.y;
         const float x1 = pointerX - centre.x, y1 = pointerY - centre.y;
 
-        Mat4 change = Mat4::Identity();
         if (gizmoMode_ == GizmoMode::Rotate) {
             // The turn of the pointer about the object's centre on screen.
             // Screen y runs down, so an anticlockwise turn seen along an axis
@@ -1352,6 +1403,8 @@ void Viewport::UpdateGizmoDrag(int x, int y, bool fine) {
                 }
                 if (!uniform) axis = gizmoActive_;
             }
+            scaleRatio = to / from;
+            scaleAxis = axis;
             float factors[3];
             for (int row = 0; row < 3; ++row) {
                 const float startScale = Length(Vec3{ gizmoStart_.m[row][0], gizmoStart_.m[row][1], gizmoStart_.m[row][2] });
@@ -1371,6 +1424,61 @@ void Viewport::UpdateGizmoDrag(int x, int y, bool fine) {
                 transform.m[row][column] = r.x * change.m[0][column] + r.y * change.m[1][column] +
                                            r.z * change.m[2][column];
         }
+    }
+    if (gizmoPlacement_ == kGizmoGroup) {
+        // Every object takes the same move, turn or scale. About the group's
+        // centre their positions swing round it or spread from it; about each
+        // one's own origin they stay where they are.
+        const bool group = pivotMode_ == PivotMode::Group;
+        const Vec3 shift{ transform.m[3][0] - origin.x, transform.m[3][1] - origin.y, transform.m[3][2] - origin.z };
+        for (const Moving& one : gizmoGroup_) {
+            const Mat4& start = one.start;
+            Mat4 t = start;
+            Vec3 offset{ start.m[3][0] - origin.x, start.m[3][1] - origin.y, start.m[3][2] - origin.z };
+            if (gizmoMode_ == GizmoMode::Move) {
+                offset += shift;
+            } else if (gizmoMode_ == GizmoMode::Rotate) {
+                for (int row = 0; row < 3; ++row)
+                    for (int column = 0; column < 3; ++column)
+                        t.m[row][column] = start.m[row][0] * change.m[0][column] + start.m[row][1] * change.m[1][column] +
+                                           start.m[row][2] * change.m[2][column];
+                if (group)
+                    offset = { offset.x * change.m[0][0] + offset.y * change.m[1][0] + offset.z * change.m[2][0],
+                               offset.x * change.m[0][1] + offset.y * change.m[1][1] + offset.z * change.m[2][1],
+                               offset.x * change.m[0][2] + offset.y * change.m[1][2] + offset.z * change.m[2][2] };
+            } else {
+                // An axis handle scales each object's own axis of that number
+                // about its own origin; about the centre, the object's axis
+                // nearest the world's one, and the distances along the world's.
+                int own = scaleAxis;
+                if (group && scaleAxis >= 0) {
+                    float best = -1.0f;
+                    for (int row = 0; row < 3; ++row) {
+                        const Vec3 r{ start.m[row][0], start.m[row][1], start.m[row][2] };
+                        const float along = std::fabs(r.x * (scaleAxis == 0) + r.y * (scaleAxis == 1) + r.z * (scaleAxis == 2)) /
+                                            std::max(1e-6f, Length(r));
+                        if (along > best) { best = along; own = row; }
+                    }
+                }
+                for (int row = 0; row < 3; ++row) {
+                    if (own >= 0 && row != own) continue;
+                    const float startScale = Length(Vec3{ start.m[row][0], start.m[row][1], start.m[row][2] });
+                    const float factor = std::clamp(startScale * scaleRatio, 0.05f, 3.9f) / std::max(1e-4f, startScale);
+                    for (int column = 0; column < 3; ++column) t.m[row][column] = start.m[row][column] * factor;
+                }
+                if (group) {
+                    if (scaleAxis < 0 || scaleAxis == 0) offset.x *= scaleRatio;
+                    if (scaleAxis < 0 || scaleAxis == 1) offset.y *= scaleRatio;
+                    if (scaleAxis < 0 || scaleAxis == 2) offset.z *= scaleRatio;
+                }
+            }
+            t.m[3][0] = origin.x + offset.x;
+            t.m[3][1] = origin.y + offset.y;
+            t.m[3][2] = origin.z + offset.z;
+            SetPlacementTransform(one.section, one.placement, t);
+        }
+        gizmoNow_ = transform;
+        return;
     }
     if (gizmoPlacement_ == kGizmoPoint) {
         if (pointSet_) pointSet_({ transform.m[3][0], transform.m[3][1], transform.m[3][2] },
@@ -1406,6 +1514,23 @@ void Viewport::EndGizmoDrag(bool keep) {
         if (pointSet_) pointSet_({ at.m[3][0], at.m[3][1], at.m[3][2] }, PointHeading(at), keep);
         return;
     }
+    if (gizmoPlacement_ == kGizmoGroup) {
+        // All of them back, or kept -- and, moved onto another section's
+        // ground, handed to it, as G did.
+        std::vector<std::pair<u32, int>> moved;
+        for (const Moving& one : gizmoGroup_) {
+            if (!keep) SetPlacementTransform(one.section, one.placement, one.start);
+            moved.push_back({ one.section, one.placement });
+        }
+        gizmoGroup_.clear();
+        if (!keep) {
+            CancelDetach();
+            return;
+        }
+        detached_.clear();
+        RehomePlacements(moved);
+        return;
+    }
     if (!keep) {
         SetPlacementTransform(gizmoSection_, gizmoPlacement_, gizmoStart_);
         CancelDetach();
@@ -1415,4 +1540,82 @@ void Viewport::EndGizmoDrag(bool keep) {
     // Moved onto another section's ground: it changes hands there.
     if (gizmoMode_ == GizmoMode::Move) RehomePlacement(gizmoSection_, gizmoPlacement_);
     (void)handle;
+}
+
+bool Viewport::TestGizmoDrag(int end) {
+    u32 section = 0;
+    int placement = -1;
+    Mat4 transform;
+    if (!GizmoTarget(section, placement, transform)) {
+        LOG_WARN("gizmo test: drag: no gizmo on the selection");
+        return false;
+    }
+    const Vec3 origin{ transform.m[3][0], transform.m[3][1], transform.m[3][2] };
+    GizmoView view = CurrentGizmoView();
+    SetGizmoFrame(view, transform);
+    const float size = GizmoSize(origin, view);
+    const Vec3 axis = GizmoHandleAxis(gizmoMode_, view, 0);
+    const float ring = size * 0.85f;
+    // The grab and the way the pointer goes, in the world: along the X arrow,
+    // a quarter of the way round the Z ring, or the X box twice as far out.
+    const auto along = [&](float t) {
+        if (gizmoMode_ == GizmoMode::Move) return origin + axis * (size * 0.7f + 5.0f * t);
+        if (gizmoMode_ == GizmoMode::Rotate) {
+            // From 45 degrees: seen from above, the Y ring lies along the X axis.
+            const float a = Radians(45.0f + 90.0f * t);
+            return origin + Vec3{ std::cos(a) * ring, std::sin(a) * ring, 0.0f };
+        }
+        return origin + axis * (size * 0.9f);
+    };
+    Vec2 centre, start;
+    if (!GizmoProject(view, origin, centre) || !GizmoProject(view, along(0.0f), start)) {
+        LOG_WARN("gizmo test: drag: the gizmo is not in view");
+        return false;
+    }
+    const auto pixel = [&](float t, POINT& p) {
+        Vec2 at = start;
+        if (gizmoMode_ == GizmoMode::Scale) at = { centre.x + (start.x - centre.x) * (1.0f + t), centre.y + (start.y - centre.y) * (1.0f + t) };
+        else if (!GizmoProject(view, along(t), at)) return false;
+        p = { (LONG)std::lround(at.x), (LONG)std::lround(at.y) };
+        return true;
+    };
+    POINT from{};
+    pixel(0.0f, from);
+    const int wanted = gizmoMode_ == GizmoMode::Rotate ? 2 : 0;
+    const int hit = GizmoHit(gizmoMode_, origin, view, (float)from.x, (float)from.y);
+    if (hit != wanted) {
+        LOG_WARN("gizmo test: drag: (%d, %d) is on handle %d, not %d", (int)from.x, (int)from.y, hit, wanted);
+        return false;
+    }
+
+    // Ctrl held for the drag: whole 15 degree steps, and all three axes alike.
+    BYTE keys[256] = {}, held[256] = {};
+    ::GetKeyboardState(keys);
+    std::memcpy(held, keys, sizeof(held));
+    const bool ctrl = gizmoMode_ != GizmoMode::Move;
+    if (ctrl) held[VK_CONTROL] |= 0x80;
+    ::SetKeyboardState(held);
+    const WPARAM buttons = MK_LBUTTON | (ctrl ? MK_CONTROL : 0);
+    ::SendMessageW(window_, WM_MOUSEMOVE, ctrl ? MK_CONTROL : 0, MAKELPARAM(from.x, from.y));
+    // A frame with the pointer resting there, as before a real click: the panels learn it is not over them.
+    Tick(0.0f);
+    const bool overPanel = ui_.WantsMouse();
+    ::SendMessageW(window_, WM_LBUTTONDOWN, buttons, MAKELPARAM(from.x, from.y));
+    const bool grabbed = GizmoDragging();
+    POINT to = from;
+    for (int step = 1; grabbed && step <= 8; ++step)
+        if (pixel((float)step / 8.0f, to)) ::SendMessageW(window_, WM_MOUSEMOVE, buttons, MAKELPARAM(to.x, to.y));
+    if (grabbed) {
+        if (end == 1) ::SendMessageW(window_, WM_KEYDOWN, VK_ESCAPE, 0);
+        else if (end == 2) ::SendMessageW(window_, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(to.x, to.y));
+        else ::SendMessageW(window_, WM_LBUTTONUP, ctrl ? MK_CONTROL : 0, MAKELPARAM(to.x, to.y));
+        if (end == 2) ::SendMessageW(window_, WM_RBUTTONUP, 0, MAKELPARAM(to.x, to.y));
+    }
+    ::SetKeyboardState(keys);
+    LOG_INFO("gizmo test: drag %s handle %d from (%d, %d) to (%d, %d), %s; %s",
+             gizmoMode_ == GizmoMode::Move ? "move" : gizmoMode_ == GizmoMode::Rotate ? "rotate" : "scale", hit,
+             (int)from.x, (int)from.y, (int)to.x, (int)to.y,
+             end == 1 ? "Esc" : end == 2 ? "right button" : "let go",
+             grabbed ? "grabbed" : overPanel ? "NOT grabbed (a panel has the pointer)" : "NOT grabbed");
+    return grabbed;
 }
