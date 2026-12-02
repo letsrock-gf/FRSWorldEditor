@@ -402,21 +402,50 @@ private:
     std::vector<nfs::PlacedInstance> clipboard_;
 
     BlenderLink blender_;
+    // Ctrl+Z for Replace with image / Restore original in the texture browser:
+    // the replacement the texture had before (none, or the image it stood for,
+    // kept as bytes because the next replacement overwrites its file).
+    struct TextureUndo final : UndoParticipant {
+        MainWindow* owner = nullptr;
+        struct Step {
+            u64 stamp = 0;
+            u32 hash = 0;
+            bool present = false;          // the texture is replaced in this state
+            std::wstring file;             // its image, a name in the kept textures folder
+            std::vector<u8> bytes;         // that image
+        };
+        std::vector<Step> steps, redo;     // a step is the state it puts back in force
+        Step Capture(u32 hash) const;      // the state the texture is in now
+        void Record(const Step& before);   // a replacement or restore just made
+        void Apply(const Step& state);
+        u64 LatestUndoStamp() const override { return steps.empty() ? 0 : steps.back().stamp; }
+        bool UndoLatest() override { return StepAcross(steps, redo, true); }
+        u64 LatestRedoStamp() const override { return redo.empty() ? 0 : redo.back().stamp; }
+        bool RedoLatest() override { return StepAcross(redo, steps, false); }
+        void ClearRedo() override { redo.clear(); }
+        bool StepAcross(std::vector<Step>& from, std::vector<Step>& to, bool undoing);
+    };
+    TextureUndo textureUndo_;
     // Ctrl+Z for a save from Blender over a model the editor made (a new
     // model, a baked road piece): the kept mesh it had before is staged again.
     // Its own part of the shared Ctrl+Z (ui/UndoRegistry.h), because the
     // objects' snapshots hold placements, not meshes. A shipped model's mesh
     // edit is not taken back here (its shipped bytes would have to be read
-    // again); its row in the edits list does that.
+    // again); its row in the edits list does that. Each save from Blender is
+    // kept under a name of its own, so undo and redo only stage kept meshes.
     struct BlenderUndo final : UndoParticipant {
         MainWindow* owner = nullptr;
         struct Step {
             u64 stamp = 0;
             std::vector<nfs::World::NewModel> before;   // each model's entry as it was
         };
-        std::vector<Step> steps;
+        std::vector<Step> steps, redo;   // a step's entries are the ones it puts back in force
         u64 LatestUndoStamp() const override { return steps.empty() ? 0 : steps.back().stamp; }
-        bool UndoLatest() override;
+        bool UndoLatest() override { return StepAcross(steps, redo, true); }
+        u64 LatestRedoStamp() const override { return redo.empty() ? 0 : redo.back().stamp; }
+        bool RedoLatest() override { return StepAcross(redo, steps, false); }
+        void ClearRedo() override { redo.clear(); }
+        bool StepAcross(std::vector<Step>& from, std::vector<Step>& to, bool undoing);
     };
     BlenderUndo blenderUndo_;
     ModelThumbnails thumbnails_;          // pictures for the Place Object catalogue

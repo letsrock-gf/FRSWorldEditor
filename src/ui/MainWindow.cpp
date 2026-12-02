@@ -324,6 +324,8 @@ bool MainWindow::Create(HINSTANCE instance, int showCommand) {
     undo::Register(this);
     blenderUndo_.owner = this;
     undo::Register(&blenderUndo_);
+    textureUndo_.owner = this;
+    undo::Register(&textureUndo_);
     instance_ = instance;
 
     INITCOMMONCONTROLSEX controls{};
@@ -3301,6 +3303,52 @@ bool MainWindow::TestRedoCommand(int id) {
         LOG_INFO("redo test: menu undo %s, redo %s", shown(ID_EDIT_UNDO), shown(ID_EDIT_REDO));
         LOG_INFO("redo test: objects %016llx, %zu to undo, %zu to redo", (unsigned long long)EditHashOf(*world_),
                  undo_.size(), redo_.size());
+        // Replaced textures with their images, and the new models Blender saves stand on.
+        u64 textures = 1469598103934665603ull, models = 1469598103934665603ull;
+        const auto mix = [](u64& hash, const void* data, size_t size) {
+            for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const u8*)data)[i]) * 1099511628211ull;
+        };
+        for (const auto& r : world_->textureReplacements) {
+            const TextureUndo::Step state = textureUndo_.Capture(r.hash);
+            mix(textures, &r.hash, sizeof(r.hash));
+            mix(textures, state.bytes.data(), state.bytes.size());
+        }
+        for (const auto& m : world_->newModels) {
+            mix(models, &m.hash, sizeof(m.hash));
+            mix(models, m.file.data(), m.file.size() * sizeof(wchar_t));
+        }
+        LOG_INFO("redo test: textures %zu replaced, %016llx", world_->textureReplacements.size(), (unsigned long long)textures);
+        LOG_INFO("redo test: blender %zu new models, %016llx", world_->newModels.size(), (unsigned long long)models);
+        return true;
+    }
+    if (id == undo::kTestTextureCommand || id == undo::kTestTexture2Command) {
+        // One texture of the first model the region places, replaced by the image the check names; the same
+        // texture again for the second command.
+        static u32 chosen = 0;
+        wchar_t image[MAX_PATH] = {};
+        if (!::GetEnvironmentVariableW(id == undo::kTestTextureCommand ? L"FRS_TEST_REDO_IMAGE" : L"FRS_TEST_REDO_IMAGE2",
+                                       image, MAX_PATH)) {
+            LOG_WARN("redo test: no image for the texture");
+            return true;
+        }
+        std::vector<u32> candidates;
+        if (chosen) candidates.push_back(chosen);
+        else
+            for (const auto& section : world_->Loaded())
+                for (const nfs::SceneryInstance& instance : section->scenery.instances)
+                    if (const nfs::SolidObject* model = world_->FindModel(section->scenery.ModelHash(instance)))
+                        for (u32 hash : model->textureHashes)
+                            if (candidates.size() < 40 && world_->FindTexture(hash)) candidates.push_back(hash);
+        for (u32 hash : candidates) {
+            ReplaceTexture(hash, false, image);
+            const bool done = std::any_of(world_->textureReplacements.begin(), world_->textureReplacements.end(),
+                                          [hash](const auto& r) { return r.hash == hash; });
+            if (!done) continue;
+            chosen = hash;
+            LOG_INFO("redo test: texture %08x replaced", hash);
+            return true;
+        }
+        LOG_WARN("redo test: no texture could be replaced");
         return true;
     }
     if (id != undo::kTestPlaceCommand) return false;
@@ -3323,11 +3371,19 @@ bool MainWindow::TestRedoCommand(int id) {
     return true;
 }
 
-bool MainWindow::BlenderUndo::UndoLatest() {
-    if (steps.empty() || !owner->world_) return false;
-    const Step step = std::move(steps.back());
-    steps.pop_back();
+bool MainWindow::BlenderUndo::StepAcross(std::vector<Step>& from, std::vector<Step>& to, bool undoing) {
+    if (from.empty() || !owner->world_) return false;
+    Step step = std::move(from.back());
+    from.pop_back();
     nfs::World& world = *owner->world_;
+    // The entries in force now, for going back the other way under the same stamp.
+    Step other;
+    other.stamp = step.stamp;
+    for (const nfs::World::NewModel& entry : step.before) {
+        const auto now = std::find_if(world.newModels.begin(), world.newModels.end(),
+                                      [&](const nfs::World::NewModel& m) { return m.hash == entry.hash; });
+        if (now != world.newModels.end()) other.before.push_back(*now);
+    }
     size_t back = 0;
     std::vector<size_t> touched;
     for (const nfs::World::NewModel& entry : step.before) {
@@ -3343,10 +3399,11 @@ bool MainWindow::BlenderUndo::UndoLatest() {
     std::sort(touched.begin(), touched.end());
     touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
     owner->viewport_.GetRenderer().ReuploadSections(world, touched);
-    LOG_INFO("undo: Blender edit taken back, %zu of %zu meshes as they were", back, step.before.size());
-    // Redo is saving in Blender again: the OBJ there still holds the edit.
-    owner->SetStatusText(2, Format(L"Blender edit undone: %zu meshes as they were before it (save in Blender again "
-                                   L"to have it back)", back));
+    if (back > 0 && !other.before.empty()) to.push_back(std::move(other));
+    LOG_INFO("%s: Blender edit %s, %zu of %zu meshes", undoing ? "undo" : "redo", undoing ? "taken back" : "put back",
+             back, step.before.size());
+    owner->SetStatusText(2, Format(undoing ? L"Blender edit undone: %zu meshes as they were before it"
+                                           : L"Blender edit redone: %zu meshes as they were after it", back));
     return back > 0;
 }
 
@@ -3412,6 +3469,67 @@ INT_PTR CALLBACK ClipDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
 
 } // namespace
 
+MainWindow::TextureUndo::Step MainWindow::TextureUndo::Capture(u32 hash) const {
+    Step state;
+    state.hash = hash;
+    if (!owner->world_) return state;
+    for (const auto& r : owner->world_->textureReplacements) {
+        if (r.hash != hash) continue;
+        state.present = true;
+        state.file = r.file;
+        const std::wstring path = io::KeptTextureFolder(owner->tracksFolder_) + L"\\" + r.file;
+        FILE* f = nullptr;
+        if (::_wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
+            u8 chunk[65536];
+            for (size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) state.bytes.insert(state.bytes.end(), chunk, chunk + n);
+            std::fclose(f);
+        }
+        break;
+    }
+    return state;
+}
+
+void MainWindow::TextureUndo::Record(const Step& before) {
+    Step step = before;
+    step.stamp = undo::NextStamp();
+    steps.push_back(std::move(step));
+    if (steps.size() > 20) steps.erase(steps.begin());
+}
+
+void MainWindow::TextureUndo::Apply(const Step& state) {
+    nfs::World& world = *owner->world_;
+    auto& list = world.textureReplacements;
+    list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& r) { return r.hash == state.hash; }), list.end());
+    if (!state.present) {
+        io::UnstageTextureReplacement(world, state.hash);
+    } else {
+        const std::wstring kept = io::KeptTextureFolder(owner->tracksFolder_) + L"\\" + state.file;
+        FILE* f = nullptr;
+        if (::_wfopen_s(&f, kept.c_str(), L"wb") == 0 && f) {
+            std::fwrite(state.bytes.data(), 1, state.bytes.size(), f);
+            std::fclose(f);
+        }
+        std::wstring error;
+        if (io::StageTextureReplacement(world, state.hash, kept, error)) list.push_back({ state.hash, state.file });
+        else LOG_WARN("undo: texture %08X could not be staged again: %S", state.hash, error.c_str());
+    }
+    owner->viewport_.GetRenderer().ReloadTextures();
+    owner->textures_.SetWorld(owner->world_.get());
+}
+
+bool MainWindow::TextureUndo::StepAcross(std::vector<Step>& from, std::vector<Step>& to, bool undoing) {
+    if (from.empty() || !owner->world_) return false;
+    Step step = std::move(from.back());
+    from.pop_back();
+    Step other = Capture(step.hash);   // as it is now, for going back the other way
+    other.stamp = step.stamp;
+    Apply(step);
+    to.push_back(std::move(other));
+    LOG_INFO("%s: texture %08X %s", undoing ? "undo" : "redo", step.hash, step.present ? "replaced as it was" : "as shipped");
+    owner->SetStatusText(2, undoing ? L"Texture replacement undone" : L"Texture replacement redone");
+    return true;
+}
+
 void MainWindow::ReplaceTexture(u32 hash, bool restore, const std::wstring& image) {
     if (!world_) return;
     if (!IsWorldFolder(gameFolder_)) {
@@ -3422,9 +3540,11 @@ void MainWindow::ReplaceTexture(u32 hash, bool restore, const std::wstring& imag
     auto& list = world_->textureReplacements;
     const auto same = [hash](const nfs::World::TextureReplacement& r) { return r.hash == hash; };
 
+    const TextureUndo::Step wasBefore = textureUndo_.Capture(hash);
     if (restore) {
         io::UnstageTextureReplacement(*world_, hash);
         list.erase(std::remove_if(list.begin(), list.end(), same), list.end());
+        if (wasBefore.present) textureUndo_.Record(wasBefore);
         SetStatusText(2, L"Texture back as shipped (not written yet: Ctrl+Shift+S)");
     } else {
         wchar_t path[MAX_PATH] = {};
@@ -3476,6 +3596,7 @@ void MainWindow::ReplaceTexture(u32 hash, bool restore, const std::wstring& imag
             return;
         }
         list.push_back({ hash, fileName });
+        textureUndo_.Record(wasBefore);
         SetStatusText(2, Format(L"Texture replaced in %zu stored copies (not written yet: Ctrl+Shift+S)", staged));
     }
 
@@ -3505,6 +3626,9 @@ void MainWindow::CloseRegion() {
     redo_.clear();
     redoStamps_.clear();
     blenderUndo_.steps.clear();
+    blenderUndo_.redo.clear();
+    textureUndo_.steps.clear();
+    textureUndo_.redo.clear();
     haveCurrent_ = false;
     for (auto& extension : extensions_) extension->OnRegionClosed();
     properties_.ForgetPictures();

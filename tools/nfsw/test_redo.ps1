@@ -6,15 +6,26 @@
 #     Ctrl+Y four times (each part in the original order, everything as after the edits); one more Ctrl+Y has
 #     nothing to redo; Ctrl+Z, a new road edit, Ctrl+Y has nothing to redo (a new edit ends the redo steps).
 #     The Edit menu's greying is logged by the state command after each phase.
+#  C  a texture replaced twice (Replace with image): Ctrl+Z, Ctrl+Z, Ctrl+Y, Ctrl+Y, a new replacement ends the redo.
+#  D  a marker placed, then moved: the same with Markers.
 #  B  (editor started again) Roads > Bake, keep B1; Ctrl+Z, keep B2 (as before the bake); Ctrl+Y, keep B3, which
 #     must be B1 byte for byte, and the road file as after the bake.
-# Usage: test_redo.ps1 -Out <scratch folder> [-Exe <bin folder>] [-SkipBake]
+#  E  (at the end of B) the first baked piece out to Blender and back as test_roadblender.ps1 does, taken in the way a
+#     save in Blender is: Ctrl+Z puts the mesh it had back, Ctrl+Y the edited one, a second save ends the redo.
+#     Needs Blender (skipped, and said so, when not found).
+# Usage: test_redo.ps1 -Out <scratch folder> [-Exe <bin folder>] [-SkipBake] [-Blender <blender.exe>]
 # (From a worktree outside the repository's usual place, set FRS_GAME_FOLDER to the game first: game.ps1 finds it.)
 param([Parameter(Mandatory = $true)][string]$Out, [string]$Exe = "$(Split-Path (Split-Path $PSScriptRoot))\build\bin\Release",
       [double]$X = 6642, [double]$Y = -1250, [double]$Z = 128.6, [double]$X2 = 6646, [double]$Y2 = -1282, [double]$Z2 = 128.1,
-      [switch]$SkipBake)
+      [switch]$SkipBake, [string]$Blender, [string]$LockScript = $env:FRS_GAME_LOCK, [string]$LockOwner = 'redo')
 if (Get-Process nfsw -ErrorAction SilentlyContinue) { "nfsw.exe is running: not starting the editor"; return }
 $log = "$Exe\FRSWorldEditor.log"
+$tools = $PSScriptRoot
+$repo = Split-Path (Split-Path $tools)
+if (-not $Blender) {
+    $Blender = Get-ChildItem 'C:\Program Files\Blender Foundation\Blender*\blender.exe' -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+}
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -45,7 +56,18 @@ public static class Rd {
 }
 '@
 function Unlink($path) { if (Test-Path $path) { cmd /c rmdir "$path" | Out-Null } }
+# The run stops when the game is running. With -LockScript (or FRS_GAME_LOCK), a script that holds a lock on the game
+# for a while (<script> acquire|release -Owner <name>, exit code 0 when taken), the lock is taken again before every
+# start and command, since the run can last longer than such a lock, and the run stops when someone else holds it.
+function Guard {
+    if (Get-Process nfsw -ErrorAction SilentlyContinue) { throw "nfsw.exe started: stopped" }
+    if (-not $LockScript -or -not (Test-Path $LockScript)) { return }
+    powershell -File $LockScript release -Owner $LockOwner | Out-Null
+    powershell -File $LockScript acquire -Owner $LockOwner -Purpose 'editor test' -WaitSeconds 900 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "the game lock is someone else's: stopped" }
+}
 function Start-Editor {
+    Guard
     Get-Process FRSWorldEditor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Exe*" } | Stop-Process -Force
     Remove-Item $log -ErrorAction SilentlyContinue
     $script:p = Start-Process "$Exe\FRSWorldEditor.exe" -WorkingDirectory $Exe -PassThru
@@ -61,6 +83,7 @@ function Start-Editor {
 # Posts a command and waits (5 minutes at most) until the log has one more line matching $done; a message box the
 # editor opens meanwhile is printed and closed.
 function Run([uint32]$id, [string]$done, [int]$settle = 2) {
+    Guard
     $before = @(Select-String -Path $log -Pattern $done).Count
     [Rd]::PostMessageW($main, 0x0111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null
     $deadline = (Get-Date).AddMinutes(5)
@@ -87,14 +110,20 @@ function Menu {
     Run $stateCmd 'redo test: objects' 1 | Out-Null
     if ((Last 'redo test: menu') -match 'menu (.*)$') { $Matches[1] } else { '?' }
 }
+# What one part holds, as the state command logs it: "textures", "blender" or "markers" -> "<count>, <hash>".
+function Hash([string]$key) {
+    Run $stateCmd 'redo test: objects' 1 | Out-Null
+    $line = Last "redo test: $key "
+    if ($line -match "redo test: $key (.*)$") { $Matches[1] } else { '?' }
+}
 # Ctrl+Z or Ctrl+Y through the Edit menu's command; returns which part took it ("undo: class X, stamp N").
 function Step([uint32]$id) {
-    $pattern = if ($id -eq $undo) { '\bundo: (class|nothing)' } else { '\bredo: (class|nothing)' }
+    $pattern = if ($id -eq $undo) { '\bundo: (class|struct|nothing)' } else { '\bredo: (class|struct|nothing)' }
     Run $id $pattern | Out-Null
     $line = Last $pattern
     if ($line -match '(undo|redo): (nothing to \w+)') { return $Matches[2] }
     # "class `anonymous namespace'::RoadsExtension, stamp 7": the last name before the stamp.
-    if ($line -match '(undo|redo): class (.*?), stamp') { return ($Matches[2] -split '::')[-1] }
+    if ($line -match '(undo|redo): (?:class|struct) (.*?), stamp') { return ($Matches[2] -split '::')[-1] }
     '?'
 }
 $failed = 0
@@ -117,6 +146,9 @@ function Same($a, $b) {
 }
 $undo = 40420; $redo = 40421; $bake = 47106
 $placeCmd = 44901; $collisionCmd = 44902; $roadCmd = 44903; $stateCmd = 44904
+$markerCmd = 44905; $markerMoveCmd = 44906; $textureCmd = 44907; $texture2Cmd = 44908
+$export = 40120; $import = 40121
+$staged = 'mesh edit: staged|mesh edit: left alone|import threw'
 $baked = 'roads: baked|nothing was baked|could not|Could not'
 $parts = @{ MainWindow = 'objects'; CollisionTools = 'collision'; RoadsExtension = 'roads' }
 
@@ -145,6 +177,18 @@ Remove-Item Env:FRS_TEST_TEXTURE, Env:FRS_TEST_EXPORT, Env:FRS_TEST_IMPORT, Env:
 $env:FRS_GAME_FOLDER = "$Out\game"
 $env:FRS_WRITE_TRACKS = "$Out\tracks"
 $env:FRS_TEST_REDO = '1'
+Add-Type -AssemblyName System.Drawing
+foreach ($pair in @(@('image1.png', 'Red'), @('image2.png', 'Blue'))) {
+    $bmp = New-Object System.Drawing.Bitmap 64, 64
+    $g = [System.Drawing.Graphics]::FromImage($bmp); $g.Clear([System.Drawing.Color]::FromName($pair[1])); $g.Dispose()
+    $bmp.Save("$Out\$($pair[0])", [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+}
+$env:FRS_TEST_REDO_IMAGE = "$Out\image1.png"
+$env:FRS_TEST_REDO_IMAGE2 = "$Out\image2.png"
+$obj = "$Out\edit\piece.obj"
+Remove-Item "$Out\edit" -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$Out\edit" | Out-Null
+$env:FRS_TEST_EXPORT = $obj; $env:FRS_TEST_IMPORT = $obj; $env:FRS_TEST_SELECT = 'FRS_ROAD_S1_'
 try {
     "=== A: object, road, collision, object; undo all, redo all"
     Write-Network
@@ -184,6 +228,43 @@ try {
     Check ([bool](Last 'ends the steps that could be redone')) 'the log says the new edit ended them'
     Copy-Item $log "$Out\A.log"
 
+    "=== C: a texture replaced twice; undo, redo"
+    $t0 = Hash 'textures'; "  start: $t0"
+    Run $textureCmd 'redo test: texture [0-9a-f]+ replaced|no texture|no image' | Out-Null
+    $t1 = Hash 'textures'
+    Run $texture2Cmd 'redo test: texture [0-9a-f]+ replaced|no texture|no image' | Out-Null
+    $t2 = Hash 'textures'
+    "  replaced: $t1 | $t2"
+    Check ($t0 -ne $t1 -and $t1 -ne $t2) 'two replacements: three different states'
+    Check ((Step $undo) -eq 'TextureUndo') 'Ctrl+Z takes the second replacement back (by the texture part)'
+    Check ((Hash 'textures') -eq $t1) 'the first image is back'
+    Check ((Step $undo) -eq 'TextureUndo') 'Ctrl+Z takes the first replacement back'
+    Check ((Hash 'textures') -eq $t0) 'the texture is as shipped'
+    Check ((Menu) -like '*redo on') 'Redo is on'
+    Check ((Step $redo) -eq 'TextureUndo' -and (Hash 'textures') -eq $t1) 'Ctrl+Y puts the first image back'
+    Check ((Step $redo) -eq 'TextureUndo' -and (Hash 'textures') -eq $t2) 'Ctrl+Y puts the second image back'
+    Check ((Step $redo) -eq 'nothing to redo') 'nothing more to redo'
+    Step $undo | Out-Null
+    Run $textureCmd 'redo test: texture [0-9a-f]+ replaced|no texture|no image' | Out-Null
+    Check ((Step $redo) -eq 'nothing to redo') 'a new replacement after Ctrl+Z ends the redo steps'
+
+    "=== D: a marker placed, then moved; undo, redo"
+    $m0 = Hash 'markers'; "  start: $m0"
+    Run $markerCmd 'redo test: marker \d+ placed|no marker' | Out-Null
+    $m1 = Hash 'markers'
+    Run $markerMoveCmd 'redo test: marker \d+ moved|no placed marker' | Out-Null
+    $m2 = Hash 'markers'
+    "  placed: $m1 | moved: $m2"
+    Check ($m0 -ne $m1 -and $m1 -ne $m2) 'placed and moved: three different states'
+    Check ((Step $undo) -eq 'MarkersExtension' -and (Hash 'markers') -eq $m1) 'Ctrl+Z takes the move back'
+    Check ((Step $undo) -eq 'MarkersExtension' -and (Hash 'markers') -eq $m0) 'Ctrl+Z takes the placement back'
+    Check ((Step $redo) -eq 'MarkersExtension' -and (Hash 'markers') -eq $m1) 'Ctrl+Y puts the marker back'
+    Check ((Step $redo) -eq 'MarkersExtension' -and (Hash 'markers') -eq $m2) 'Ctrl+Y puts the move back'
+    Check ((Step $redo) -eq 'nothing to redo') 'nothing more to redo'
+    Step $undo | Out-Null
+    Run $markerMoveCmd 'redo test: marker \d+ moved|no placed marker' | Out-Null
+    Check ((Step $redo) -eq 'nothing to redo') 'a new marker edit after Ctrl+Z ends the redo steps'
+
     if ($SkipBake) { return }
     "=== B: bake; Ctrl+Z; Ctrl+Y (editor started again)"
     Write-Network
@@ -204,9 +285,34 @@ try {
     Check ($b1 -ne $b2) 'the undone bake (B2) differs from the bake (B1)'
     $menu = (Menu); "  menu:       $menu"
     Copy-Item $log "$Out\B.log"
+
+    "=== E: the first baked piece to Blender and back; undo, redo"
+    if (-not $Blender -or -not (Test-Path $Blender)) { "  Blender not found: pass -Blender (E not run)"; return }
+    Run $export 'exported|pick: FRS_TEST_SELECT|could not be written' | Out-Null
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not (Test-Path "$Out\edit\piece.json")) { Start-Sleep -Seconds 1 }
+    Start-Sleep -Seconds 2
+    if (-not (Test-Path $obj)) { "  nothing exported: E stopped"; $failed++; return }
+    & $Blender --background --factory-startup --python "$repo\blender\frs_quickedit.py" --python "$tools\blender_edit.py" -- $obj 2>&1 |
+        Where-Object { $_ -match 'FRS|Error|error' } | ForEach-Object { "  $_" }
+    if (-not (Test-Path "$obj.sent")) { "  Blender did not send the OBJ: E stopped"; $failed++; return }
+    $b0 = Hash 'blender'; "  before: $b0"
+    Run $import $staged | Out-Null
+    $b1 = Hash 'blender'; "  saved:  $b1"
+    Check ($b0 -ne $b1) 'the save from Blender changed the kept mesh'
+    Check ((Step $undo) -eq 'BlenderUndo' -and (Hash 'blender') -eq $b0) 'Ctrl+Z puts the mesh it had back'
+    Check ((Step $redo) -eq 'BlenderUndo' -and (Hash 'blender') -eq $b1) 'Ctrl+Y puts the edited mesh back'
+    Check ((Step $redo) -eq 'nothing to redo') 'nothing more to redo'
+    Step $undo | Out-Null
+    Run $import $staged | Out-Null
+    Check ((Step $redo) -eq 'nothing to redo') 'a second save from Blender after Ctrl+Z ends the redo steps'
+    Copy-Item $log "$Out\E.log"
+} catch {
+    "STOPPED: $_"; $failed++
 } finally {
     if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
-    Remove-Item Env:FRS_WRITE_TRACKS, Env:FRS_GAME_FOLDER, Env:FRS_TEST_REDO -ErrorAction SilentlyContinue
+    Remove-Item Env:FRS_WRITE_TRACKS, Env:FRS_GAME_FOLDER, Env:FRS_TEST_REDO, Env:FRS_TEST_REDO_IMAGE, Env:FRS_TEST_REDO_IMAGE2, Env:FRS_TEST_EXPORT, Env:FRS_TEST_IMPORT, Env:FRS_TEST_SELECT -ErrorAction SilentlyContinue
+    if ($LockScript -and (Test-Path $LockScript)) { powershell -File $LockScript release -Owner $LockOwner | Out-Null }
     Unlink "$Out\game\TRACKS"; Unlink "$Out\game\GLOBAL"
     "=== $(if ($failed) { "$failed check(s) FAILED" } else { 'all checks passed' })"
 }

@@ -17,6 +17,7 @@
 #include "render/RenderExtension.h"
 #include "render/WorldRenderer.h"
 #include "ui/MainWindow.h"
+#include "ui/UndoRegistry.h"
 #include "ui/Resource.h"
 
 #include "imgui.h"
@@ -230,9 +231,10 @@ Aabb MarkerPickBox(const nfs::Marker& marker) {
 
 D3DCOLOR Argb(u32 rgb, u32 alpha) { return (D3DCOLOR)((alpha << 24) | (rgb & 0xFFFFFF)); }
 
-class MarkersExtension : public EditorExtension, public RenderExtension {
+class MarkersExtension : public EditorExtension, public RenderExtension, public UndoParticipant {
 public:
-    explicit MarkersExtension(MainWindow& window) : app_(window) {}
+    explicit MarkersExtension(MainWindow& window) : app_(window) { undo::Register(this); }
+    ~MarkersExtension() override { undo::Unregister(this); }
 
     void OnCreate() override {
         app_.Renderer().AddExtension(this);
@@ -255,6 +257,9 @@ public:
             case ID_MARKER_DELETE:   DeleteSelection(); return true;
             case ID_MARKER_TO_VIEW:  MoveSelectionToView(); return true;
             case ID_MARKER_WRITE:    WriteMarkersToGame(false); return true;
+            case undo::kTestMarkerCommand:
+            case undo::kTestMarkerMoveCommand:
+            case undo::kTestStateCommand:    return TestCommand(id);
             default:                 return false;
         }
     }
@@ -268,6 +273,10 @@ public:
         if (!world) return;
         markers_.Load(app_.GameFolder(), world->Region());
         markers_.PlaceOnGround(*world);
+        undo_.clear();
+        redo_.clear();
+        current_ = Snapshot();
+        current_.markers = markers_.Markers();
         RefreshPreviews();
         app_.Catalog().Refresh();
 
@@ -280,6 +289,9 @@ public:
 
     void OnRegionClosed() override {
         markers_.Clear();
+        undo_.clear();
+        redo_.clear();
+        current_ = Snapshot();
         app_.Catalog().Refresh();
     }
 
@@ -479,7 +491,99 @@ public:
     // drawn over the world, and one under the cursor is what is aimed at.
     float PickTolerance() const override { return 0.0f; }
 
+    // ---- UndoParticipant (ui/UndoRegistry.h): the markers as they stood after each edit. Every edit ends in
+    // SavePlacedMarkers, which asks Record whether the markers differ from the last step.
+    u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    void ClearRedo() override { redo_.clear(); }
+    bool UndoLatest() override { return StepAcross(undo_, redo_, true); }
+    bool RedoLatest() override { return StepAcross(redo_, undo_, false); }
+
 private:
+    struct Snapshot {
+        u64 stamp = 0;
+        std::vector<nfs::Marker> markers;
+    };
+
+    static u64 MarkersHash(const std::vector<nfs::Marker>& markers) {
+        u64 hash = 1469598103934665603ull;
+        const auto mix = [&hash](const void* data, size_t size) {
+            for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const u8*)data)[i]) * 1099511628211ull;
+        };
+        const auto text = [&](const std::string& s) { mix(s.data(), s.size()); mix("|", 1); };
+        for (const nfs::Marker& m : markers) {
+            text(m.name);
+            text(m.opens);
+            for (const std::string& race : m.races) text(race);
+            const float numbers[] = { m.position.x, m.position.y, m.position.z, m.heading, m.radius, m.doorForward,
+                                      m.doorRight, m.doorUp, m.doorTurn };
+            mix(numbers, sizeof(numbers));
+            const int kinds[2] = { (int)m.kind, (int)m.style };
+            mix(kinds, sizeof(kinds));
+        }
+        return hash;
+    }
+
+    // An edit just finished: when the markers differ from the last step, the last step is kept for Ctrl+Z.
+    void Record() {
+        if (!app_.World()) return;
+        if (MarkersHash(markers_.Markers()) == MarkersHash(current_.markers)) return;
+        current_.stamp = undo::NextStamp();
+        undo_.push_back(std::move(current_));
+        if (undo_.size() > 100) undo_.erase(undo_.begin());
+        redo_.clear();
+        current_ = Snapshot();
+        current_.markers = markers_.Markers();
+    }
+
+    bool StepAcross(std::vector<Snapshot>& from, std::vector<Snapshot>& to, bool undoing) {
+        if (from.empty() || !app_.World()) return false;
+        // The markers as they are now go to the other side, under the step's own stamp.
+        Snapshot now;
+        now.stamp = from.back().stamp;
+        now.markers = std::move(current_.markers);
+        to.push_back(std::move(now));
+        current_.markers = std::move(from.back().markers);
+        from.pop_back();
+        markers_.Restore(current_.markers);
+        app_.Renderer().ClearSelection();
+        SavePlacedMarkers();
+        app_.Status(undoing ? L"Marker edit undone" : L"Marker edit redone");
+        return true;
+    }
+
+    bool TestCommand(int id) {
+        if (!std::getenv("FRS_TEST_REDO") || !app_.World()) return false;
+        if (id == undo::kTestStateCommand) {
+            LOG_INFO("redo test: markers %zu placed, %016llx", markers_.PlacedCount(),
+                     (unsigned long long)MarkersHash(markers_.Markers()));
+            return false;
+        }
+        if (id == undo::kTestMarkerCommand) {
+            if (markers_.Markers().empty()) { LOG_WARN("redo test: no marker to stand beside"); return true; }
+            Vec3 at = markers_.Markers()[0].position;
+            at.x += 10.0f;
+            const int index = (int)markers_.AddPlaced(nfs::MarkerKind::RaceStart, at, 0.0f);
+            SavePlacedMarkers();
+            LOG_INFO("redo test: marker %d placed", index);
+            return true;
+        }
+        for (size_t i = markers_.Markers().size(); i-- > 0;) {
+            nfs::Marker* marker = markers_.Mutable(i);
+            if (!marker->IsPlaced()) continue;
+            marker->position.x += 3.0f;
+            markers_.MarkPlacedChanged();
+            SavePlacedMarkers();
+            LOG_INFO("redo test: marker %zu moved", i);
+            return true;
+        }
+        LOG_WARN("redo test: no placed marker to move");
+        return true;
+    }
+
+    std::vector<Snapshot> undo_, redo_;
+    Snapshot current_;
+
     int Selected() const { return app_.Renderer().ExtensionSelection(this); }
     void Select(int index) { app_.Renderer().SelectExtension(this, index); }
 
@@ -526,6 +630,7 @@ private:
 
     void SavePlacedMarkers() {
         RefreshPreviews();
+        Record();
         if (!markers_.PlacedChanged()) return;
         if (!markers_.SavePlaced())
             app_.Message(L"Could not write " + markers_.PlacedPath(), MB_ICONWARNING);

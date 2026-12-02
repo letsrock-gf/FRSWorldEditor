@@ -117,6 +117,8 @@ public:
     // of the kind; a race start has no races until some are chosen.
     size_t AddPlaced(MarkerKind kind, const Vec3& position, float heading);
     bool   RemovePlaced(size_t index);
+    // The markers put back as an undo step had them.
+    void   Restore(const std::vector<Marker>& markers) { markers_ = markers; placedChanged_ = true; }
     bool   PlacedChanged() const { return placedChanged_; }
     void   MarkPlacedChanged() { placedChanged_ = true; }
     size_t PlacedCount() const;

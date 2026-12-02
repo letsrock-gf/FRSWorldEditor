@@ -132,5 +132,9 @@ constexpr int kTestPlaceCommand     = 44901;   // a copy of a placed object, 5 m
 constexpr int kTestCollisionCommand = 44902;   // one ground quad of collision
 constexpr int kTestRoadCommand      = 44903;   // a road node moved 3 m
 constexpr int kTestStateCommand     = 44904;   // "redo test: ..." lines with each part's state
+constexpr int kTestMarkerCommand    = 44905;   // a marker placed 10 m from the first one
+constexpr int kTestMarkerMoveCommand= 44906;   // the last placed marker moved 3 m
+constexpr int kTestTextureCommand   = 44907;   // a texture replaced with FRS_TEST_REDO_IMAGE
+constexpr int kTestTexture2Command  = 44908;   // the same texture replaced with FRS_TEST_REDO_IMAGE2
 
 } // namespace undo
