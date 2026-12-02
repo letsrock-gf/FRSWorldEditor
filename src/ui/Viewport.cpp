@@ -301,7 +301,8 @@ LRESULT Viewport::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (used) return 0;
             }
             if (!looking_ && !Transforming() && (lParam & (1 << 30)) == 0) {
-                if (wParam == 'G') { BeginTransform(TransformMode::Move);   return 0; }
+                // G only brings the move gizmo up; the mouse stays free to drag it (02/12).
+                if (wParam == 'G') { ::PostMessageW(::GetParent(window_), WM_COMMAND, ID_GIZMO_MOVE, 0); return 0; }
                 if (wParam == 'R') { BeginTransform(TransformMode::Rotate); return 0; }
 
                 if (wParam == 'F') { FrameSelection(); return 0; }
