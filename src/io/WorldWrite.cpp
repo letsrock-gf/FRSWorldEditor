@@ -1136,6 +1136,10 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
     size_t cutPolygons = 0;
 
     size_t applied = 0;
+    // The same added polygon twice in a pack (a Flip or Move that landed on its twin wrote such lines):
+    // read once, so the next save drops the copy.
+    std::unordered_set<std::string> seenAdds;
+    size_t repeatedAdds = 0;
     char line[1024];
     while (std::fgets(line, sizeof(line), file)) {
         if (line[0] == 'C') {
@@ -1177,6 +1181,7 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
                             &a[0], &a[1], &a[2], &a[3], &flags, &consumed) < 10) continue;
             const auto found = collisionPacks.find(number);
             if (found == collisionPacks.end()) continue;
+            if (!seenAdds.insert(line).second) { ++repeatedAdds; continue; }
             nfs::CollisionPolygon polygon;
             const char* at = line + consumed;
             bool whole = true;
@@ -1425,6 +1430,7 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
         world.zoneOutlines.emplace(section, outline);
     LOG_INFO("NFS World edits: %zu applied from the list, %zu collision polygons deleted by it", applied,
              cutPolygons);
+    if (repeatedAdds) LOG_INFO("NFS World edits: %zu added collision polygons were in the list twice, read once", repeatedAdds);
     SaveKeptObjPack();
     return applied;
 }
