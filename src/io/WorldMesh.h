@@ -142,6 +142,14 @@ bool StageWorldMesh(nfs::World& world, u32 hash, const std::wstring& keptPath, s
 // under the shipped model's name and hash.
 bool WholeReplacement(const std::wstring& keptPath);
 
+// Whether a new model's kept mesh was saved from Blender (HAND_<hash>-...obj,
+// "# frs-by-hand" at its top) rather than made by the editor itself (a bake,
+// a first import). The mark is the kept file's name, so a Ctrl+Z or a list
+// that names the older file takes it away with the edit.
+bool KeptByHand(const std::wstring& keptPath);
+// The same for a staged new model: false for a model that is not new, or a car.
+bool NewModelByHand(const nfs::World& world, u32 hash);
+
 // Whether this section's file stores or places an edited model.
 bool SectionHasMeshEdits(const nfs::World& world, const nfs::LoadedSection& loaded);
 

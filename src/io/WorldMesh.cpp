@@ -1356,6 +1356,16 @@ bool WholeReplacement(const std::wstring& keptPath) {
     return false;
 }
 
+bool KeptByHand(const std::wstring& keptPath) {
+    const size_t slash = keptPath.find_last_of(L"\\/");
+    return keptPath.compare(slash == std::wstring::npos ? 0 : slash + 1, 5, L"HAND_") == 0;
+}
+
+bool NewModelByHand(const nfs::World& world, u32 hash) {
+    const nfs::World::NewModel* entry = NewModelOf(world, hash);
+    return entry && entry->car.empty() && KeptByHand(entry->file);
+}
+
 namespace {
 
 // `node`, a shipped object of hash `hash`, with the kept mesh `file` applied:
@@ -2042,8 +2052,11 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
         return hash;
     };
 
+    // `byHand`: a new model saved again from Blender (KeptByHand), which the
+    // road bake then leaves as it is instead of building it again.
     const auto keepNew = [&](const ObjMesh& mesh, const nfs::LoadedSection& section, const std::string& name, u32 hash,
-                             const Mat4& toModel, std::wstring& kept, std::wstring& error, bool whole = false) {
+                             const Mat4& toModel, std::wstring& kept, std::wstring& error, bool whole = false,
+                             bool byHand = false) {
         std::vector<u32> textures(mesh.groups.size(), 0);
         for (size_t g = 0; g < mesh.groups.size(); ++g)
             if (mesh.groups[g].indexCount && !(textures[g] = MaterialTexture(world, mesh.groups[g].material)) &&
@@ -2051,11 +2064,14 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
                 error = L"material " + Widen(mesh.groups[g].material) + L": " + error;
                 return false;
             }
-        kept = folder + L"\\" + KeptName(whole ? L"" : L"NEW_", hash, whole ? L"_whole.obj" : L".obj");
+        // A save from Blender is named HAND_ so KeptByHand needs no file opened (8 ms each under the
+        // virus scanner, hundreds of road pieces).
+        kept = folder + L"\\" + KeptName(whole ? L"" : byHand ? L"HAND_" : L"NEW_", hash, whole ? L"_whole.obj" : L".obj");
         FILE* f = nullptr;
         if (::_wfopen_s(&f, kept.c_str(), L"w") != 0 || !f) { error = L"could not write " + kept; return false; }
         std::fprintf(f, "# FRS World Editor: NFS World %s %s (%08X)\n", whole ? "mesh" : "new model", name.c_str(), hash);
         if (whole) std::fprintf(f, "# frs-topology whole\n");   // WholeReplacement
+        if (byHand) std::fprintf(f, "# frs-by-hand\n");          // KeptByHand
         std::fprintf(f, "# model space, game axes (Z up); vt as the game stores it (v down); usemtl tex_<hash> = game texture\n");
         std::fprintf(f, "o %s\n", name.c_str());
         // The game draws texture x vertex colour at double strength (its baked
@@ -2284,7 +2300,8 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
                 const nfs::SolidObject* model = world.FindModel(known.hash);
                 const nfs::LoadedSection* home = SectionNumbered(world, known.section);
                 if (!model || !home ||
-                    !keepNew(mesh, *home, model->name, known.hash, InverseAffine(entry->second.transform), kept, why) ||
+                    !keepNew(mesh, *home, model->name, known.hash, InverseAffine(entry->second.transform), kept, why,
+                             false, true) ||
                     !StageNewWorldModel(world, known.section, known.hash, kept, why)) {
                     out.refused += L"  " + name + L": " + why + L"\n";
                     continue;

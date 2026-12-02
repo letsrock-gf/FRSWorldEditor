@@ -40,6 +40,7 @@
 #include "io/WorldTexture.h"
 #include "io/TextureImport.h"
 #include "io/WorldPlace.h"
+#include "roads/RoadBake.h"
 #include "ui/WorldDialogs.h"
 
 #include <commctrl.h>
@@ -321,6 +322,8 @@ void DarkTitleBar(HWND window) {
 
 bool MainWindow::Create(HINSTANCE instance, int showCommand) {
     undo::Register(this);
+    blenderUndo_.owner = this;
+    undo::Register(&blenderUndo_);
     instance_ = instance;
 
     INITCOMMONCONTROLSEX controls{};
@@ -2403,7 +2406,28 @@ void MainWindow::ImportObj(const std::wstring& path, bool quick, const Vec3* new
         // does not read. A shape the manifest does not name (or any, with
         // `newOrigin`) becomes a new model placed where it stands.
         io::WorldMeshImport result;
+        // The made models' entries as they are, so Ctrl+Z can stage again the
+        // kept mesh one of them had before this save (BlenderUndo).
+        const std::vector<nfs::World::NewModel> madeBefore = world_->newModels;
         const bool staged = io::ImportWorldMeshes(*world_, tracksFolder_, path, result, newOrigin, quick);
+        BlenderUndo::Step undoStep;
+        size_t baked = 0;
+        for (u32 hash : result.hashes) {
+            const auto was = std::find_if(madeBefore.begin(), madeBefore.end(),
+                                          [&](const nfs::World::NewModel& m) { return m.hash == hash; });
+            if (was == madeBefore.end() || !was->car.empty()) continue;
+            const auto now = std::find_if(world_->newModels.begin(), world_->newModels.end(),
+                                          [&](const nfs::World::NewModel& m) { return m.hash == hash; });
+            if (now == world_->newModels.end() || now->file == was->file) continue;
+            undoStep.before.push_back(*was);
+            const nfs::SolidObject* model = world_->FindModel(hash);
+            baked += model && roads::IsBakedRoadModel(model->name);
+        }
+        if (!undoStep.before.empty()) {
+            undoStep.stamp = undo::NextStamp();
+            blenderUndo_.steps.push_back(std::move(undoStep));
+            if (blenderUndo_.steps.size() > 50) blenderUndo_.steps.erase(blenderUndo_.steps.begin());
+        }
         std::vector<size_t> touched = result.sections;
         for (size_t i = 0; i < world_->Loaded().size(); ++i)
             for (u32 hash : result.hashes)
@@ -2428,6 +2452,13 @@ void MainWindow::ImportObj(const std::wstring& path, bool quick, const Vec3* new
         if (result.removed) status += Format(L" -- %zu old placements taken out", result.removed);
         if (!result.refused.empty())
             status += Format(L" -- %zu left alone (see the log)", result.objectsRead - result.staged);
+        // A baked road piece saved from Blender leaves the bake's hands
+        // (roads/RoadBake.h): say so, since the next Bake behaves differently.
+        if (baked) {
+            status += Format(L" -- %zu baked road pieces are your own models now: Bake keeps them as edited and no "
+                             L"longer builds them from the road (their collision still comes from the road)", baked);
+            LOG_INFO("mesh edit: %zu baked road pieces edited by hand, kept by later bakes", baked);
+        }
         SetStatusText(2, status);
         if (!quick) {
             std::wstring message = Format(L"Read %zu objects from the OBJ.\n\n", result.objectsRead);
@@ -2540,7 +2571,9 @@ void MainWindow::EditInBlender() {
     if (selection.empty() || !selection.front().object) {
         ::MessageBoxW(window_,
                       L"Select the objects to edit first.\n\n"
-                      L"Click an object to select it, and Ctrl-click to add more.",
+                      L"Click an object to select it, and Ctrl-click to add more.\n\n"
+                      L"A baked road piece: untick Roads > Show Roads (procedural) first, which shows the baked "
+                      L"pieces in place of the road network so a click picks them.",
                       kWindowTitle, MB_ICONINFORMATION | MB_OK);
         return;
     }
@@ -2872,6 +2905,26 @@ void MainWindow::ExportSelectedObjects() {
     if (!viewport_.GetRenderer().CollisionSelection().empty()) {
         ExportSelectedCollision();
         return;
+    }
+
+    // FRS_TEST_SELECT=<model name or the start of one>: every placement of the
+    // first model (by name) it fits is the selection, for scripted checks of a
+    // model no click can be aimed at (a baked road piece, test_roadblender.ps1).
+    char wanted[256] = {};
+    if (world_ && ::GetEnvironmentVariableA("FRS_TEST_SELECT", wanted, sizeof(wanted))) {
+        std::string best;
+        std::vector<std::pair<u32, int>> chosen;
+        for (size_t s = 0; s < world_->Loaded().size(); ++s) {
+            const auto& placements = world_->Loaded()[s]->placements;
+            for (size_t k = 0; k < placements.size(); ++k) {
+                const nfs::SolidObject* model = world_->FindModel(placements[k].instance.modelHash);
+                if (!model || model->name.rfind(wanted, 0) != 0) continue;
+                if (best.empty() || model->name < best) { best = model->name; chosen.clear(); }
+                if (model->name == best) chosen.push_back({ (u32)s, (int)k });
+            }
+        }
+        viewport_.GetRenderer().SelectPlacements(chosen);
+        LOG_INFO("pick: FRS_TEST_SELECT %s -> %s, %zu placements", wanted, best.c_str(), chosen.size());
     }
 
     const auto& selection = viewport_.GetRenderer().Selection();
@@ -3270,6 +3323,33 @@ bool MainWindow::TestRedoCommand(int id) {
     return true;
 }
 
+bool MainWindow::BlenderUndo::UndoLatest() {
+    if (steps.empty() || !owner->world_) return false;
+    const Step step = std::move(steps.back());
+    steps.pop_back();
+    nfs::World& world = *owner->world_;
+    size_t back = 0;
+    std::vector<size_t> touched;
+    for (const nfs::World::NewModel& entry : step.before) {
+        std::wstring why;
+        if (!io::StageNewWorldModel(world, entry.section, entry.hash, entry.file, why)) {
+            LOG_WARN("undo: the new model %08X could not take back %S: %S", entry.hash, entry.file.c_str(), why.c_str());
+            continue;
+        }
+        ++back;
+        for (size_t i = 0; i < world.Loaded().size(); ++i)
+            if (world.Loaded()[i]->HoldsModel(entry.hash)) touched.push_back(i);
+    }
+    std::sort(touched.begin(), touched.end());
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+    owner->viewport_.GetRenderer().ReuploadSections(world, touched);
+    LOG_INFO("undo: Blender edit taken back, %zu of %zu meshes as they were", back, step.before.size());
+    // Redo is saving in Blender again: the OBJ there still holds the edit.
+    owner->SetStatusText(2, Format(L"Blender edit undone: %zu meshes as they were before it (save in Blender again "
+                                   L"to have it back)", back));
+    return back > 0;
+}
+
 // --- clip and detail --------------------------------------------------------------
 
 void MainWindow::ApplyViewSettings(const float values[5], bool store) {
@@ -3424,6 +3504,7 @@ void MainWindow::CloseRegion() {
     undoStamps_.clear();
     redo_.clear();
     redoStamps_.clear();
+    blenderUndo_.steps.clear();
     haveCurrent_ = false;
     for (auto& extension : extensions_) extension->OnRegionClosed();
     properties_.ForgetPictures();

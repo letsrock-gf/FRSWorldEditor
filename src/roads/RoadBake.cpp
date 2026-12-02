@@ -2,6 +2,7 @@
 
 #include "core/Log.h"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 
@@ -9,6 +10,15 @@ namespace roads {
 
 bool IsBakedRoadModel(const std::string& name) {
     return name.compare(0, std::char_traits<char>::length(kBakedModelPrefix), kBakedModelPrefix) == 0;
+}
+
+std::string BakedModelName(const std::string& pieceName) {
+    std::string model = pieceName.rfind("FRS_", 0) == 0 ? "" : "FRS_";
+    for (char c : pieceName) {
+        const bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        model.push_back(plain ? (char)std::toupper((unsigned char)c) : '_');
+    }
+    return model;
 }
 
 namespace {

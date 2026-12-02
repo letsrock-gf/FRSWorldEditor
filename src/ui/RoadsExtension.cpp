@@ -14,6 +14,7 @@
 #include "core/Log.h"
 #include "io/CollisionEdit.h"
 #include "io/TextureImport.h"
+#include "io/WorldMesh.h"
 #include "io/WorldTexture.h"
 #include "io/WorldWrite.h"
 #include "nfs/SceneryEdit.h"
@@ -852,9 +853,12 @@ public:
             return true;
         });
         // The baked models stand where the procedural roads are drawn; the
-        // editor shows the description, which is what is being edited.
+        // editor shows the description, which is what is being edited. A
+        // piece edited in Blender is shown all the same: it is no longer what
+        // the description makes, and it is the one the game will draw.
         app_.Renderer().SetHiddenModels([this](const nfs::SolidObject& model) {
-            return visible_ && (roads::IsBakedRoadModel(model.name) || faceHidden_.count(model.hash) != 0);
+            return visible_ && ((roads::IsBakedRoadModel(model.name) && !HandEditedBaked().count(model.hash)) ||
+                                faceHidden_.count(model.hash) != 0);
         });
         AddMenu();
         AddAccelerators();
@@ -7724,7 +7728,37 @@ private:
 
     void Bake();
     void Unbake();
-    bool RemoveBaked(size_t& removed);
+    // Takes out every model the last bake made except the pieces edited in
+    // Blender since (HandEditedBaked): those are the user's now; `kept` says
+    // how many stayed.
+    bool RemoveBaked(size_t& removed, size_t* kept = nullptr);
+    // The baked pieces (FRS_ROAD_*) the user has saved from Blender since the
+    // bake made them and that are still placed: their kept mesh is HAND_
+    // (io::NewModelByHand). Worked out again only when the region's models
+    // change, because the view asks for every model it draws.
+    const std::unordered_set<u32>& HandEditedBaked() const {
+        const nfs::World* world = app_.World();
+        if (!world) { handEdited_.clear(); handWorld_ = nullptr; return handEdited_; }
+        if (world == handWorld_ && world->ModelsVersion() == handVersion_ && world->newModels.size() == handCount_)
+            return handEdited_;
+        handWorld_ = world;
+        handVersion_ = world->ModelsVersion();
+        handCount_ = world->newModels.size();
+        handEdited_.clear();
+        for (const nfs::World::NewModel& entry : world->newModels) {
+            if (!entry.car.empty() || !io::KeptByHand(entry.file)) continue;
+            const nfs::SolidObject* model = world->FindModel(entry.hash);
+            if (model && roads::IsBakedRoadModel(model->name) && io::ModelPlaced(*world, entry.hash))
+                handEdited_.insert(entry.hash);
+        }
+        return handEdited_;
+    }
+    mutable std::unordered_set<u32> handEdited_;
+    mutable const nfs::World* handWorld_ = nullptr;
+    mutable u32 handVersion_ = 0;
+    mutable size_t handCount_ = 0;
+    // A placement deleted changes neither of the above: the bake asks afresh.
+    void ForgetHandEdited() { handWorld_ = nullptr; }
     bool BakeCollision(const std::vector<roads::MeshPiece>& pieces, size_t& added, size_t& removed);
 
     std::wstring CollisionRecordPath() const {
@@ -9730,18 +9764,25 @@ void RoadsExtension::DrawOverlay(IDirect3DDevice9* device, const Camera& camera,
 
 // ---- baking --------------------------------------------------------------
 
-bool RoadsExtension::RemoveBaked(size_t& removed) {
+bool RoadsExtension::RemoveBaked(size_t& removed, size_t* kept) {
     removed = 0;
+    if (kept) *kept = 0;
     nfs::World* world = app_.World();
     if (!world) return false;
     // The streaming zones the last bake widened go back as shipped (only the bake widens them).
     if (nfs::IsWorld()) world->zoneOutlines = world->manualZoneOutlines;   // hand-widened ones stay
     nfs::WorldGraphRoads().clear();   // and its roads leave the game's road graph
+    // A piece edited in Blender is the user's own model now: it stays.
+    ForgetHandEdited();
+    const std::unordered_set<u32> byHand = HandEditedBaked();
     std::vector<u32> hashes;
     for (const nfs::SolidObject* model : world->AllModels())
-        if (model && roads::IsBakedRoadModel(model->name) &&
+        if (model && roads::IsBakedRoadModel(model->name) && !byHand.count(model->hash) &&
             std::find(hashes.begin(), hashes.end(), model->hash) == hashes.end())
             hashes.push_back(model->hash);
+    if (kept) *kept = byHand.size();
+    if (!byHand.empty())
+        LOG_INFO("roads: %zu baked pieces edited in Blender are kept as they are", byHand.size());
     if (hashes.empty()) return true;
     if (nfs::IsWorld()) {
         // NFS World: taken out in memory and written by the bake's own save --
@@ -10714,8 +10755,8 @@ void RoadsExtension::Unbake() {
     size_t collisionAdded = 0, collisionRemoved = 0, polesAdded = 0, polesRemoved = 0;
     if (nfs::IsWorld()) {
         // NFS World: everything comes out in memory, then one save writes it.
-        size_t removed = 0;
-        if (!RemoveBaked(removed) || !BakePoles({}, polesAdded, polesRemoved) ||
+        size_t removed = 0, byHand = 0;
+        if (!RemoveBaked(removed, &byHand) || !BakePoles({}, polesAdded, polesRemoved) ||
             (app_.Collision() && !BakeCollision({}, collisionAdded, collisionRemoved)) || !app_.SaveEdits()) {
             app_.Message(L"The baked roads could not be taken out of the game's files. The log has why.",
                          MB_ICONWARNING);
@@ -10723,8 +10764,13 @@ void RoadsExtension::Unbake() {
         }
         app_.ReopenRegionKeepingView();
         WriteBakeStamp();
+        // The edited pieces are the user's: they stay, but the road collision
+        // under them went with the rest of the bake.
+        const std::wstring kept = byHand ? Fmt(L"; %zu pieces you edited in Blender stay (your own models now, "
+                                               L"without the road's collision: delete them to have them gone)", byHand)
+                                         : std::wstring();
         app_.Status(Fmt(L"%zu baked road pieces and %zu collision polygons removed from the game; the road network "
-                        L"is kept in the editor (Ctrl+Z puts them back)", removed, collisionRemoved));
+                        L"is kept in the editor (Ctrl+Z puts them back)%s", removed, collisionRemoved, kept.c_str()));
         return;
     }
     if (!BakePoles({}, polesAdded, polesRemoved) ||
@@ -10787,8 +10833,8 @@ void RoadsExtension::Bake() {
     }
     // NFS World: what the last bake made comes out first, in memory (the
     // region is not reopened before the save, which would drop the rest).
-    size_t removed = 0;
-    if (worldGame && !RemoveBaked(removed)) {
+    size_t removed = 0, byHand = 0;
+    if (worldGame && !RemoveBaked(removed, &byHand)) {
         app_.Message(L"The roads baked before could not be taken out, so nothing was baked. The log has why.",
                      MB_ICONWARNING);
         return;
@@ -10858,7 +10904,7 @@ void RoadsExtension::Bake() {
 
     // What the last bake made goes first, so the network is the only source.
     progress.Step(L"Taking out the last bake...");
-    if (!worldGame && !RemoveBaked(removed)) {
+    if (!worldGame && !RemoveBaked(removed, &byHand)) {
         app_.Message(L"The roads baked before could not be taken out, so nothing was baked. The log has why.",
                      MB_ICONWARNING);
         return;
@@ -10946,6 +10992,39 @@ void RoadsExtension::Bake() {
         if (cuts) LOG_INFO("roads: %zu pieces cut where they cross visibility zones with no section in common", cuts);
     }
 
+    // A piece edited in Blender stays as the user left it (RemoveBaked kept
+    // its model): the road no longer makes it. Its collision above was still
+    // made from the road, as the first bake made it.
+    size_t skipped = 0;
+    if (byHand) {
+        std::unordered_set<std::string> keptNames;
+        if (const nfs::World* current = app_.World())
+            for (u32 hash : HandEditedBaked())
+                if (const nfs::SolidObject* model = current->FindModel(hash)) keptNames.insert(model->name);
+        const auto before = pieces.size();
+        pieces.erase(std::remove_if(pieces.begin(), pieces.end(),
+                                    [&](const roads::MeshPiece& piece) {
+                                        return keptNames.count(roads::BakedModelName(piece.name)) != 0;
+                                    }),
+                     pieces.end());
+        skipped = before - pieces.size();
+        LOG_INFO("roads: %zu pieces not built again: edited in Blender, kept as they are", skipped);
+        if (pieces.empty()) {   // every piece is one edited by hand: the rest of the bake is written all the same
+            if (worldGame) {
+                if (!app_.SaveEdits()) {
+                    app_.Message(L"The roads' collision and street furniture could not be written into the game's "
+                                 L"files (the log has why). Ctrl+Z takes the bake back.", MB_ICONWARNING);
+                    return;
+                }
+                app_.ReopenRegionKeepingView();
+            }
+            WriteBakeStamp();
+            app_.Status(Fmt(L"Roads baked: every piece is one you edited in Blender (%zu), kept as it is; %zu "
+                            L"collision polygons, %zu street lights", byHand, collisionAdded, polesAdded));
+            return;
+        }
+    }
+
     if (worldGame) {
         size_t swapped = 0;
         for (roads::MeshPiece& piece : pieces) {
@@ -10996,15 +11075,19 @@ void RoadsExtension::Bake() {
     if (nfs::World* reloaded = app_.World())
         for (const nfs::SolidObject* model : reloaded->AllModels())
             baked += model && roads::IsBakedRoadModel(model->name);
+    baked = baked >= byHand ? baked - byHand : 0;   // the pieces edited by hand were not made by this bake
     // Pieces with nothing to draw (collision only: posts, pillars) are not
     // written as models, so they are not counted.
     size_t meshes = 0;
     for (const roads::MeshPiece& piece : pieces) meshes += piece.VertexCount() > 0;
+    const std::wstring kept = byHand ? Fmt(L"%zu pieces you edited in Blender kept as they are (not built again; "
+                                           L"delete one to have the bake make it again); ", byHand)
+                                     : std::wstring();
     app_.Status(Fmt(L"Roads baked: %zu of %zu pieces are in the game now (%zu old ones replaced), "
                     L"%zu collision polygons (%zu old removed), %zu street lights, ground: %zu meshes and %zu "
-                    L"polygons moved; %s",
+                    L"polygons moved; %s%s",
                     baked, meshes, removed, collisionAdded, collisionRemoved, polesAdded, groundMeshes,
-                    groundPolygons, routes.c_str()));
+                    groundPolygons, kept.c_str(), routes.c_str()));
     LOG_INFO("roads: baked %zu of %zu pieces from %S", baked, meshes, obj.c_str());
     if (!worldGame) {
         // The game's own objects the lights placed by hand reach.

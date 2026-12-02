@@ -402,6 +402,23 @@ private:
     std::vector<nfs::PlacedInstance> clipboard_;
 
     BlenderLink blender_;
+    // Ctrl+Z for a save from Blender over a model the editor made (a new
+    // model, a baked road piece): the kept mesh it had before is staged again.
+    // Its own part of the shared Ctrl+Z (ui/UndoRegistry.h), because the
+    // objects' snapshots hold placements, not meshes. A shipped model's mesh
+    // edit is not taken back here (its shipped bytes would have to be read
+    // again); its row in the edits list does that.
+    struct BlenderUndo final : UndoParticipant {
+        MainWindow* owner = nullptr;
+        struct Step {
+            u64 stamp = 0;
+            std::vector<nfs::World::NewModel> before;   // each model's entry as it was
+        };
+        std::vector<Step> steps;
+        u64 LatestUndoStamp() const override { return steps.empty() ? 0 : steps.back().stamp; }
+        bool UndoLatest() override;
+    };
+    BlenderUndo blenderUndo_;
     ModelThumbnails thumbnails_;          // pictures for the Place Object catalogue
     // Models whose picture is not on disk yet, drawn in the background after a
     // region loads so the catalogue opens on finished pictures.
