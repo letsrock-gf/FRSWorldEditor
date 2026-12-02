@@ -136,6 +136,15 @@ function Keep($step) {
     Copy-Item "$models\roads-L5RA.txt" "$dir\roads-L5RA.txt" -ErrorAction SilentlyContinue
     "  kept $step : $(@(Get-ChildItem $dir -Recurse -File).Count) files"
 }
+# Waits (5 minutes at most) until the log has more "NFS World save:" lines than $before: the files are written.
+function Wait-Save([int]$before) {
+    $deadline = (Get-Date).AddMinutes(5)
+    while ((Get-Date) -lt $deadline -and -not $p.HasExited -and @(Select-String -Path $log -Pattern 'NFS World save:').Count -le $before) {
+        Start-Sleep -Milliseconds 500
+    }
+    if (@(Select-String -Path $log -Pattern 'NFS World save:').Count -le $before) { "  no save in the log after the step" }
+    Start-Sleep -Seconds 1
+}
 function Same($a, $b) {
     $fa = @(Get-ChildItem "$Out\$a" -Recurse -File | ForEach-Object { $_.FullName.Substring("$Out\$a".Length) } | Sort-Object)
     $fb = @(Get-ChildItem "$Out\$b" -Recurse -File | ForEach-Object { $_.FullName.Substring("$Out\$b".Length) } | Sort-Object)
@@ -251,6 +260,11 @@ try {
     "=== D: a marker placed, then moved; undo, redo"
     $m0 = Hash 'markers'; "  start: $m0"
     Run $markerCmd 'redo test: marker \d+ placed|no marker' | Out-Null
+    # Markers stand in a region's free-roam zones (TRACKS\ROUTES<region>\PathsFreeRoam.bin); a game without that file
+    # (NFS World's L5RA) has none to place, in the Library as here.
+    if ((Last 'redo test: (marker \d+ placed|no marker)') -match 'no marker') {
+        "  the region has no markers (no free-roam zones): D not run"
+    } else {
     $m1 = Hash 'markers'
     Run $markerMoveCmd 'redo test: marker \d+ moved|no placed marker' | Out-Null
     $m2 = Hash 'markers'
@@ -264,6 +278,7 @@ try {
     Step $undo | Out-Null
     Run $markerMoveCmd 'redo test: marker \d+ moved|no placed marker' | Out-Null
     Check ((Step $redo) -eq 'nothing to redo') 'a new marker edit after Ctrl+Z ends the redo steps'
+    }
 
     if ($SkipBake) { return }
     "=== B: bake; Ctrl+Z; Ctrl+Y (editor started again)"
@@ -272,13 +287,17 @@ try {
     Run $bake $baked
     Keep 'B1'
     if (-not (Test-Path "$Out\B1\frs-original\L5RA-edits.txt")) { "the bake wrote nothing: stopped"; $failed++; return }
+    # The step is logged first; the region is reopened and saved after it (seconds later), so the folder is kept
+    # once that save is in the log.
+    $saves = @(Select-String -Path $log -Pattern 'NFS World save:').Count
     $u = Step $undo
     Check ($u -eq 'RoadsExtension') "Ctrl+Z takes the bake back (by $u)"
-    Start-Sleep -Seconds 3
+    Wait-Save $saves
     Keep 'B2'
+    $saves = @(Select-String -Path $log -Pattern 'NFS World save:').Count
     $r = Step $redo
     Check ($r -eq 'RoadsExtension') "Ctrl+Y bakes it again from the copy (by $r)"
-    Start-Sleep -Seconds 3
+    Wait-Save $saves
     Keep 'B3'
     Same 'B1' 'B3'
     $b1 = (Get-FileHash "$Out\B1\frs-original\L5RA-edits.txt").Hash; $b2 = if (Test-Path "$Out\B2\frs-original\L5RA-edits.txt") { (Get-FileHash "$Out\B2\frs-original\L5RA-edits.txt").Hash } else { 'none' }
