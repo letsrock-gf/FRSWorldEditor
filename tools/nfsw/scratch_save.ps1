@@ -3,7 +3,9 @@
 # Usage: scratch_save.ps1 -Out <folder> [-Exe <bin folder>] [-Game <Data2015>] [-AddLines <edit-list line>...]
 # -AddLines go at the end of the scratch copy of the list (never the game's), so a test can place what it checks.
 param([Parameter(Mandatory = $true)][string]$Out, [string]$Exe = "$(Split-Path (Split-Path $PSScriptRoot))\build-new\bin\Release",
-      [string]$Game = (& "$PSScriptRoot\game.ps1"), [int]$Minutes = 20, [string[]]$AddLines = @())
+      [string]$Game = (& "$PSScriptRoot\game.ps1"), [int]$Minutes = 20, [string[]]$AddLines = @(), [string]$AddKept = "")
+# -AddKept <folder>: its subfolders (textures, objects) go into the scratch frs-original and its lines.txt at the end
+# of the list -- what a tool that writes edit-list lines made, tried before it is installed.
 if (Get-Process nfsw -ErrorAction SilentlyContinue) { 'nfsw.exe is running: nothing done'; exit 2 }
 if (Get-Process FRSWorldEditor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Exe*" }) { 'that editor is open: nothing done'; exit 2 }
 Add-Type 'using System; using System.Runtime.InteropServices; public static class SS { [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }' -ErrorAction SilentlyContinue
@@ -13,6 +15,10 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 # The list, kept meshes/textures and shipped originals: read from FRS_WRITE_TRACKS\frs-original, so a copy (never a
 # junction: the save writes the list there).
 robocopy "$Game\TRACKS\frs-original" "$Out\frs-original" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($AddKept) {
+    robocopy $AddKept "$Out\frs-original" /E /XF lines.txt /NFL /NDL /NJH /NJS /NP | Out-Null
+    if (Test-Path "$AddKept\lines.txt") { [IO.File]::AppendAllText("$Out\frs-original\L5RA-edits.txt", [IO.File]::ReadAllText("$AddKept\lines.txt")) }
+}
 if ($AddLines.Count) { [IO.File]::AppendAllText("$Out\frs-original\L5RA-edits.txt", (($AddLines | ForEach-Object { "$_`n" }) -join '')) }
 try {
     Remove-Item $log -ErrorAction SilentlyContinue

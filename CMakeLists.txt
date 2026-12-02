@@ -46,6 +46,7 @@ add_executable(FRSWorldEditor WIN32
     src/io/WorldMesh.cpp
     src/io/WorldPlace.cpp
     src/io/WorldTexture.cpp
+    src/io/WorldObjectMotion.cpp
     src/io/WorldWrite.cpp
     src/io/WorldLights.cpp
     src/io/SelectionExport.cpp

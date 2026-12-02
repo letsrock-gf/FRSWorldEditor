@@ -336,6 +336,10 @@ public:
     void SetPreviewAnimations(std::vector<WorldAnimationPlacement> extra) {
         objectAnimations_.SetExtraPlacements(std::move(extra));
     }
+    // Moving scenery the editor adds (io/WorldObjectMotion.h): its section chunks, read as a shipped file's.
+    void AddObjectAnimationChunks(const std::vector<Chunk>& chunks, int section) {
+        objectAnimations_.AddWorldSection(chunks, section);
+    }
 
     // The race barrier groups the layout file names (chunk 0x3412F): byte 0
     // of a collision polygon indexes this list, entry 0 being "NONE". A group

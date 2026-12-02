@@ -290,6 +290,45 @@ bool DumpRegion(const nfs::World& world, const std::wstring& folder) {
     }
     LOG_INFO("region dump: %zu texture animations, %zu scrolling textures -> motion.txt", animations, scrolls);
 
+    // Moving scenery (nfs/WorldAnimation.h), as the viewport shows it: for each placement, the parts that draw a
+    // model, posed in world space kObjectRate times a second over one loop (its frames at its speed, then its hold
+    // at the end). A converter writes them as the target's own frames.
+    //   I <placement> <tree> <section> <key> <speed> <hold> <frames>
+    //   P <part> <model> <animation frames> <fps> <animation name>   then <frames> lines of 16 floats (row vectors)
+    size_t objectParts = 0;
+    if (FILE* out = OpenText(folder + L"\\objects.txt", buffer)) {
+        constexpr double kObjectRate = 30.0;
+        constexpr long long kMostFrames = 20000;
+        const nfs::WorldAnimations& moving = world.ObjectAnimations();
+        std::vector<std::vector<Mat4>> poses;
+        for (size_t i = 0; i < moving.Placements().size(); ++i) {
+            const nfs::WorldAnimationPlacement& placement = moving.Placements()[i];
+            const nfs::WorldAnimationTree& tree = moving.Trees()[placement.tree];
+            double length = 0.0;
+            for (const nfs::WorldAnimationPart& part : tree.parts)
+                if (part.frames > 1 && part.fps > 0) length = std::max(length, (double)(part.frames - 1) / part.fps);
+            const double seconds = (length + placement.loopDelay) / std::max(placement.speed, 1e-4f);
+            const long long frames = std::clamp(std::llround(seconds * kObjectRate), 1LL, kMostFrames);
+            std::fprintf(out, "I %zu %08X %d %08X %.9g %.9g %lld\n", i, tree.hash, placement.section, placement.key,
+                         placement.speed, placement.loopDelay, frames);
+            poses.assign((size_t)frames, {});
+            for (long long k = 0; k < frames; ++k) moving.Pose(placement, (double)k / kObjectRate, poses[(size_t)k]);
+            for (size_t p = 0; p < tree.parts.size(); ++p) {
+                const nfs::WorldAnimationPart& part = tree.parts[p];
+                if (!part.model) continue;
+                std::fprintf(out, "P %zu %08X %d %.9g %s\n", p, part.model, part.frames, part.fps,
+                             part.animation.empty() ? "-" : part.animation.c_str());
+                for (const std::vector<Mat4>& pose : poses) {
+                    for (int k = 0; k < 16; ++k) std::fprintf(out, k ? " %.9g" : "%.9g", pose[p].m[k / 4][k % 4]);
+                    std::fprintf(out, "\n");
+                }
+                ++objectParts;
+            }
+        }
+        std::fclose(out);
+    }
+    LOG_INFO("region dump: %zu moving parts -> objects.txt", objectParts);
+
     // Collision, every pack of every section, corners as stored (game axes).
     size_t polygons = 0;
     if (FILE* out = OpenText(folder + L"\\collision.txt", buffer)) {

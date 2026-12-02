@@ -5,6 +5,7 @@
 #include "io/TextureImport.h"
 #include "io/WorldLights.h"
 #include "io/WorldMesh.h"
+#include "io/WorldObjectMotion.h"
 #include "io/WorldPlace.h"
 #include "io/WorldTexture.h"
 #include "nfs/TextureDecode.h"
@@ -1281,6 +1282,13 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
             ++applied;
             continue;
         }
+        if (line[0] == 'X' && line[1] == 'O') {
+            // Moving scenery (io/WorldObjectMotion.h): section, hash, model, rate, frames file, the still copy.
+            std::wstring why;
+            if (ApplyObjectMotionLine(world, line, tracksFolder + kBackupFolder, bySection, why)) ++applied;
+            else LOG_WARN("moving scenery from the list not applied: %S", why.c_str());
+            continue;
+        }
         if (line[0] == 'X' && line[1] == 'A') {
             // A texture animation of new textures: fps, name, then the frames' hashes in order.
             unsigned fps = 0;
@@ -1712,7 +1720,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
             }
         const bool edited    = !loaded->removedNatives.empty() || !loaded->movedNatives.empty() ||
                                !loaded->texturePatches.empty() || !loaded->placements.empty() || meshes || cut ||
-                               newTextures;
+                               newTextures || HasObjectMotions(*loaded);
 
         char line[512];
         for (const auto& removed : loaded->removedNatives) {
@@ -1752,7 +1760,8 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         // out still spawn them (ponytail: rewritten on every save, 13 sections today).
         // Moved ones too: a file written before the lamps' lights followed them (io/WorldLights.h) lacks them.
         if (!loaded->placementsChanged && !loaded->collisionChanged && loaded->placements.empty() &&
-            loaded->removedNatives.empty() && loaded->movedNatives.empty() && !meshes && !resized && !cut && !hosts)
+            loaded->removedNatives.empty() && loaded->movedNatives.empty() && !meshes && !resized && !cut && !hosts &&
+            !HasObjectMotions(*loaded))
             continue;   // the file already says this
 
         // The stream holds the section as it shipped: the editor reads the
@@ -1786,6 +1795,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         // The lamps' lights (io/WorldLights.h): appended at the end, the shipped pack padded where it stands.
         if (loaded->info->streamParts <= 1 && !WriteSectionLights(world, *loaded, bytes, lightCount, report.error))
             return false;
+        AppendObjectMotions(*loaded, bytes);   // at the end of the file, as the game's own
         // A texture section is streamed in parts, and the table says where
         // each ends. A file whose parts cannot be told is not written: the
         // game would read the larger levels from where they no longer are.
@@ -1968,6 +1978,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         }
     }
 
+    list += ObjectMotionLines();   // after the placements, whose still copies they took out
     const std::wstring edits = backups + L"\\" + world.Region() + L"-edits.txt";
     if (list.empty()) ::DeleteFileW(edits.c_str());
     else if (!WriteWhole(edits, (const u8*)list.data(), list.size())) {

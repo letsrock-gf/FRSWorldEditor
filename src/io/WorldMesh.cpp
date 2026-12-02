@@ -1,4 +1,5 @@
 #include "io/WorldMesh.h"
+#include "io/WorldObjectMotion.h"
 
 #include "core/Log.h"
 #include "io/ObjMesh.h"
@@ -1522,7 +1523,7 @@ bool ModelPlaced(const nfs::World& world, u32 hash) {
     for (const auto& loaded : world.Loaded())
         for (const auto& placement : loaded->placements)
             if (placement.instance.modelHash == hash) return true;
-    return false;
+    return ObjectMotionDraws(hash);   // moving scenery draws it, its still copies taken out
 }
 
 std::vector<u32> NewTexturesInUse(const nfs::World& world) {
