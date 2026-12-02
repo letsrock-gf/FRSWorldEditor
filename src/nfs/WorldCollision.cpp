@@ -1311,7 +1311,8 @@ bool GrowCollisionGridWest(std::vector<u8>& region, int rows) {
 }
 
 bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out,
-                        const std::vector<GridEntry>* roads) {
+                        const std::vector<GridEntry>* roads, size_t foreignFrom, size_t* foreignInShippedRows) {
+    if (foreignInShippedRows) *foreignInShippedRows = 0;
     // Collision west of the shipped grid (lower game x = collision z): whole
     // rows are added before row 0, so the origin moves and every shipped cell's
     // index grows by rows * columns. The region file's header follows at Save
@@ -1321,7 +1322,9 @@ bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std
     if (roads) for (const GridEntry& entry : *roads) west = std::min(west, entry.z0);
     // +2: the rectangle section 25000 owns starts at row 2 (0x6d8d20 drops a cell
     // before it), so the westmost box stays in owned rows.
-    const int rowsWest = west < kGridOriginZ ? (int)std::ceil((kGridOriginZ - west) / kGridCell) + 2 : 0;
+    const int rowsNeeded = west < kGridOriginZ ? (int)std::ceil((kGridOriginZ - west) / kGridCell) + 2 : 0;
+    const int rowsWest = rowsNeeded ? std::max(rowsNeeded, kGridRowsWestMin) : 0;
+    if (rowsNeeded) LOG_INFO("collision grid: %d rows west needed by the westmost box, %d added", rowsNeeded, rowsWest);
     if ((kGridRows + rowsWest) * kGridColumns > 0xFFFF) return false;
     // gridRowsWest is set only once the grid really is rewritten with the rows added (end of this function):
     // the region file's header follows it at Save, and a header grown over an unshifted grid would send every
@@ -1367,6 +1370,18 @@ bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std
         a = std::clamp((int)std::floor((lo - origin) / kCell), 0, cellCount - 1);
         b = std::clamp((int)std::floor((hi - origin) / kCell + 0.5f), 0, cellCount - 1);
     };
+    // Shipped rows are rowsWest and on: a box of another file's pack reaching one refuses the whole grid.
+    size_t intoShipped = 0;
+    for (size_t e = foreignFrom; e < entries.size(); ++e) {
+        int z0, z1;
+        span(entries[e].z0, entries[e].z1, kOriginZ, kRowsZ, z0, z1);
+        if (z1 >= rowsWest) ++intoShipped;
+    }
+    if (intoShipped) {
+        if (foreignInShippedRows) *foreignInShippedRows = intoShipped;
+        LOG_WARN("collision grid: %zu boxes of packs outside the grid's file reach the shipped rows", intoShipped);
+        return false;
+    }
     for (const GridEntry& entry : entries) {
         int x0, x1, z0, z1;
         span(entry.x0, entry.x1, kOriginX, kColumns, x0, x1);

@@ -515,9 +515,33 @@ void ResetCollisionPass() {
     foreignArticleId = 1000000;
 }
 
-bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<CollisionEdit>& edits,
+// Whether a section's bytes hold the collision grid (0x3B802: STREAML5RA_25000.BUN in L5RA).
+bool HoldsCollisionGrid(const nfs::LoadedSection& loaded, ByteSpan bytes) {
+    nfs::ChunkReader reader(bytes, loaded.info->streamOffset);
+    nfs::Chunk chunk;
+    while (reader.Next(chunk))
+        if (chunk.id == kChunkWorldCollisionGrid) return true;
+    return false;
+}
+
+// Whether this save has something for the collision grid that `loaded` holds even with no collision edit of
+// its own: the grown boxes of other files' packs, the roads' segments. Left unwritten, the grid's file stays as
+// an earlier save made it while the region file's header and section table are made again from the shipped one
+// (02/12 13:53: a 179-row grid under a 115-row header, a grown file under its shipped size).
+bool GridHasWork(const nfs::LoadedSection& loaded, ByteSpan bytes) {
+    return !loaded.collision.empty() && (!pendingGrid.empty() || !roadCells.empty()) && HoldsCollisionGrid(loaded, bytes);
+}
+
+// The payload of a collision pack after its 0x11 filler, which follows the pack's place in the file.
+ByteSpan PackPayload(const nfs::Chunk& chunk) {
+    size_t filler = 0;
+    while (filler < 16 && filler < chunk.raw.size && chunk.raw.data[filler] == 0x11) ++filler;
+    return chunk.raw.sub(filler, chunk.raw.size);
+}
+
+bool PatchCollision(const nfs::LoadedSection& loaded, ByteSpan shipped, const std::vector<CollisionEdit>& edits,
                     std::vector<u8>& bytes, WorldWriteReport& counts, std::wstring& error) {
-    if (edits.empty()) return true;
+    if (edits.empty() && !GridHasWork(loaded, ByteSpan{ bytes.data(), bytes.size() })) return true;
     struct Splice { size_t at, size; std::vector<u8> payload; };
     std::vector<Splice> splices;
 
@@ -586,6 +610,8 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
     }
 
     std::vector<nfs::GridEntry> grown;
+    // The packs spliced: own edits, or added ground of this file's other packs spilled into them.
+    std::unordered_set<u32> rewritten;
     nfs::Chunk grid;
     bool haveGrid = false;
     nfs::ChunkReader reader(ByteSpan{ bytes.data(), bytes.size() }, loaded.info->streamOffset);
@@ -634,6 +660,7 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
             counts.collisionAdded   += edit->adds.size() - std::min(skipped, edit->adds.size());
             counts.collisionSkipped += skipped;
         }
+        rewritten.insert(number);
         splices.push_back(std::move(splice));
     }
     // Left out at home but written into another pack's box: not left out.
@@ -641,6 +668,7 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         if (!item.atHome && item.abroad && counts.collisionSkipped) { --counts.collisionSkipped; ++counts.collisionAdded; }
     // The instances that got polygons into every grid cell their box touches,
     // or the game finds the new ground only now and then (nfs::AddToCollisionGrid).
+    const size_t foreignFrom = grown.size();
     if (!haveGrid) {
         pendingGrid.insert(pendingGrid.end(), grown.begin(), grown.end());
         foreignArticleId = std::max(foreignArticleId, nextArticleId);
@@ -652,11 +680,22 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         Splice splice;
         splice.at   = (size_t)(grid.raw.data - bytes.data());
         splice.size = grid.raw.size;
+        size_t intoShipped = 0;
         // ponytail: false = nothing new or not the shipped layout; then left as it is.
-        if (nfs::AddToCollisionGrid(grid.raw, grown, splice.payload, &roadCells)) {
+        if (nfs::AddToCollisionGrid(grid.raw, grown, splice.payload, &roadCells, foreignFrom, &intoShipped)) {
             splices.push_back(std::move(splice));
             if (!roadCells.empty()) LOG_INFO("NFS World: %zu road segments listed in the collision grid", roadCells.size());
             roadCells.clear();
+        } else if (intoShipped) {
+            error = std::to_wstring(intoShipped) + L" collision boxes of the packs outside " +
+                    std::wstring(loaded.info->fileName) + L" would be listed in the shipped cells of its collision "
+                    L"grid. Nothing was written.";
+            return false;
+        } else if (grown.size() > foreignFrom) {
+            // The other files' boxes would be in no cell: their ground found only now and then.
+            error = L"The collision grid of " + std::wstring(loaded.info->fileName) + L" could not take the " +
+                    std::to_wstring(grown.size() - foreignFrom) + L" boxes of the packs outside it. Nothing was written.";
+            return false;
         } else if (!grown.empty()) {
             // Not the shipped layout, or a cell list would pass 255 entries: the grid and the region file's header
             // stay as shipped (nfs::gridRowsWest is left at 0), and the grown boxes are not listed.
@@ -672,6 +711,35 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         bytes.erase(bytes.begin() + (long long)splice->at, bytes.begin() + (long long)(splice->at + splice->size));
         bytes.insert(bytes.begin() + (long long)splice->at, splice->payload.begin(), splice->payload.end());
     }
+    // Every other pack leaves as it shipped, byte for byte: a save never alters ground nothing in the edit list
+    // names (Palmont's packs live in the grid's file, an imported city's in its own sections).
+    std::unordered_map<u32, ByteSpan> asShipped;
+    {
+        nfs::ChunkReader shippedReader(shipped, loaded.info->streamOffset);
+        nfs::Chunk shippedChunk;
+        while (shippedReader.Next(shippedChunk))
+            if (shippedChunk.id == nfs::kChunkWorldCollisionPack) asShipped[numberOf(shippedChunk)] = PackPayload(shippedChunk);
+    }
+    size_t packs = 0, same = 0;
+    nfs::ChunkReader check(ByteSpan{ bytes.data(), bytes.size() }, loaded.info->streamOffset);
+    nfs::Chunk packChunk;
+    while (check.Next(packChunk)) {
+        if (packChunk.id != nfs::kChunkWorldCollisionPack) continue;
+        ++packs;
+        const u32 number = numberOf(packChunk);
+        if (rewritten.count(number)) continue;
+        const auto was = asShipped.find(number);
+        const ByteSpan now = PackPayload(packChunk);
+        if (was == asShipped.end() || was->second.size != now.size ||
+            std::memcmp(was->second.data, now.data, now.size) != 0) {
+            error = L"Collision pack " + std::to_wstring(number) + L" of " + std::wstring(loaded.info->fileName) +
+                    L" has no edit but would not be written as it shipped. Nothing was written.";
+            return false;
+        }
+        ++same;
+    }
+    LOG_INFO("collision: %S: %zu packs, %zu rewritten, %zu as shipped byte for byte", loaded.info->fileName.c_str(),
+             packs, packs - same, same);
     return true;
 }
 // Props the game makes physical when hit (trash cans, pop machines, parked
@@ -1638,11 +1706,51 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     std::vector<std::vector<u8>> built(sectionCount);
     std::vector<std::vector<u32>> builtParts(sectionCount);
     ResetCollisionPass();
+    // 02/12 13:53: the list had lost Palmont's collision lines (taken out by hand), so STREAML5RA_25000.BUN had
+    // nothing of its own and was left as the 13:31 save made it (grown, its grid 65 rows wider), while L5RA.BUN
+    // was made again with the shipped header and section table: a pair the game was never given.
+    auto leftFilesAgree = [&]() {
+        if (!pendingGrid.empty()) {
+            report.error = std::to_wstring(pendingGrid.size()) + L" collision boxes of the packs outside the grid's "
+                           L"file found no collision grid after them. Nothing was written.";
+            return false;
+        }
+        for (size_t k = 0; k < sectionCount; ++k) {
+            if (fate[k] != kLeft) continue;
+            const nfs::LoadedSection* left = world.MutableLoaded(k);
+            if (!left || !left->info || left->info->fileName.empty()) continue;
+            const ByteSpan was = world.SectionBytes(*left->info);
+            if (was.empty()) continue;
+            const std::wstring file = target + L"\\" + left->info->fileName;
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            if (!::GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &attributes)) continue;
+            const u64 size = ((u64)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
+            const bool grid = !left->collision.empty() && HoldsCollisionGrid(*left, was);
+            // The grid's file: its size can stay while its grid does not (grids grow by 0x100).
+            const bool stale = size != (u64)was.size || (grid && !HoldsAlready(file, was.data, was.size));
+            if (stale && grid) {
+                report.error = file + L" is not as it shipped, yet the edit list has nothing for it, so this save "
+                               L"would leave it while the region file's grid header and section table are made "
+                               L"again from the shipped ones. Nothing was written.";
+                return false;
+            }
+            // ponytail: other files only warn; W991 (STREAML5RA_0xD4E798F8.BUN) is like this since 27/11 and would
+            // stop every save. Refuse them too once it is dealt with.
+            if (stale)
+                LOG_WARN("NFS World: %S is %llu bytes, %zu as shipped, and this save leaves it: the section table "
+                         "will say the shipped size", file.c_str(), (unsigned long long)size, was.size);
+        }
+        return true;
+    };
     WorldLightsCount lightCount;
     for (size_t step = 0; step < sectionCount * 2; ++step) {
         const bool write = step >= sectionCount;
         const size_t i = step % sectionCount;
         WorldWriteReport& counts = report;
+
+        // Between building and writing: the region file is made again from the shipped table below, so a file
+        // this save leaves alone must be as it shipped, and the grid must have taken every other file's boxes.
+        if (step == sectionCount && !leftFilesAgree()) return false;
 
         nfs::LoadedSection* loaded = world.MutableLoaded(i);
         if (!loaded || !loaded->info || loaded->info->fileName.empty()) continue;
@@ -1765,9 +1873,12 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         // Removed objects too: files written before their props were taken
         // out still spawn them (ponytail: rewritten on every save, 13 sections today).
         // Moved ones too: a file written before the lamps' lights followed them (io/WorldLights.h) lacks them.
+        // The collision grid's file takes the other files' grown boxes and the roads' segments even when it has
+        // nothing of its own (sections go in table order: STREAML5RA_25000.BUN comes after an added map's).
+        const bool gridWork = GridHasWork(*loaded, world.SectionBytes(*loaded->info));
         if (!loaded->placementsChanged && !loaded->collisionChanged && loaded->placements.empty() &&
             loaded->removedNatives.empty() && loaded->movedNatives.empty() && !meshes && !resized && !cut && !hosts &&
-            !HasObjectMotions(*loaded))
+            !HasObjectMotions(*loaded) && !gridWork)
             continue;   // the file already says this
 
         // The stream holds the section as it shipped: the editor reads the
@@ -1775,7 +1886,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         const ByteSpan shipped = world.SectionBytes(*loaded->info);
         if (shipped.empty()) continue;
 
-        if (!edited) {
+        if (!edited && !gridWork) {
             fate[i] = kPutBack;
             continue;
         }
@@ -1797,7 +1908,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         const std::vector<CollisionEdit> written = CutUnderRaised(*loaded, collisionEdits, underCut, underPieces);
         if (underCut)
             LOG_INFO("collision: %zu ground polygons under raised added ground cut into %zu pieces", underCut, underPieces);
-        if (!PatchCollision(*loaded, written, bytes, counts, report.error)) return false;
+        if (!PatchCollision(*loaded, shipped, written, bytes, counts, report.error)) return false;
         // The lamps' lights (io/WorldLights.h): appended at the end, the shipped pack padded where it stands.
         if (loaded->info->streamParts <= 1 && !WriteSectionLights(world, *loaded, bytes, lightCount, report.error))
             return false;

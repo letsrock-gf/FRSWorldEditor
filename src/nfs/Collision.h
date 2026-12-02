@@ -220,8 +220,17 @@ bool CutUnderRaised(const CollisionPolygon& ground, const std::vector<const Coll
 // one; `out` is then left alone.
 // `roads`: segments of the road graph (key = segment index) for list 3 of the
 // cells their boxes touch, where the game looks for the roads about a place.
+// `foreignFrom`: entries from that index on come from packs of other files (an imported city's own sections,
+// west of the shipped grid). None of them may reach a shipped row: when one would, nothing is written, false is
+// returned and `foreignInShippedRows` (when given) says how many did, so one city's work never adds to the
+// other's cells.
 bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out,
-                        const std::vector<GridEntry>* roads = nullptr);
+                        const std::vector<GridEntry>* roads = nullptr, size_t foreignFrom = (size_t)-1,
+                        size_t* foreignInShippedRows = nullptr);
+// The fewest rows a grid that reaches west is widened by: the 65 the save of 02/12 13:31 used for an added map. Any
+// box west of the shipped grid that needs no more keeps every shipped cell's index (and the region file's
+// header) where it was, whatever is edited out west.
+constexpr int kGridRowsWestMin = 65;
 // Rows of 96 m the last AddToCollisionGrid added west of the shipped grid (0:
 // none), and the same told to the region file's grid header. False when the
 // header is not the shipped one.
