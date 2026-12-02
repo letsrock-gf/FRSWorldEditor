@@ -1,5 +1,7 @@
 # Isolated test of a baked road piece edited in Blender on NFS World (own build, posted messages, scratch folders;
-# never writes to the game, never starts while nfsw.exe runs). The road network is test_roadbake.ps1's one road.
+# never writes to the game, never starts while nfsw.exe runs). The road network is test_roadbake.ps1's road and a
+# second segment after it, so the bake makes more than the one piece edited. From a worktree, set FRS_GAME_FOLDER
+# to the game first (game.ps1 otherwise looks two folders above the repository).
 #  A  Roads > Bake, keep A1
 #  E  the first piece (FRS_TEST_SELECT=FRS_ROAD_S1_) exported as Edit in Blender does, edited by Blender in the
 #     background (the editor's frs_quickedit.py + blender_edit.py: half of it raised 2 units, Ctrl+S), taken in the
@@ -107,7 +109,9 @@ Set-Content -Path "$models\roads-L5RA.txt" -Encoding ascii -Value @(
     "FRSROADS 2",
     [string]::Format($inv, "node 1 {0} {1} {2} 0 0", $X, $Y, $Z),
     [string]::Format($inv, "node 2 {0} {1} {2} 0 0", $X2, $Y2, $Z2),
-    "segment 1 1 2 1 1 3.5 10 RDP_LANEA_YS_AA_KT RDP_LANEB_WD_AA_KT 2 0.15 ARC_SIDEWALK_E 0 0 1 ARC_BARRIERTYPEFWY_WH 4 0")
+    [string]::Format($inv, "node 3 {0} {1} {2} 0 0", 2 * $X2 - $X, 2 * $Y2 - $Y, 2 * $Z2 - $Z),
+    "segment 1 1 2 1 1 3.5 10 RDP_LANEA_YS_AA_KT RDP_LANEB_WD_AA_KT 2 0.15 ARC_SIDEWALK_E 0 0 1 ARC_BARRIERTYPEFWY_WH 4 0",
+    "segment 2 2 3 1 1 3.5 10 RDP_LANEA_YS_AA_KT RDP_LANEB_WD_AA_KT 2 0.15 ARC_SIDEWALK_E 0 0 1 ARC_BARRIERTYPEFWY_WH 4 0")
 
 $obj = "$Out\edit\piece.obj"
 Remove-Item Env:FRS_TEST_TEXTURE -ErrorAction SilentlyContinue

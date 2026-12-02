@@ -11074,6 +11074,7 @@ void RoadsExtension::Bake() {
                 app_.ReopenRegionKeepingView();
             }
             WriteBakeStamp();
+            LOG_INFO("roads: baked 0 pieces: every piece is one edited in Blender, kept as it is");
             app_.Status(Fmt(L"Roads baked: every piece is one you edited in Blender (%zu), kept as it is; %zu "
                             L"collision polygons, %zu street lights", byHand, collisionAdded, polesAdded));
             return;
