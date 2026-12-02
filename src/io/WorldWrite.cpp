@@ -3,6 +3,7 @@
 #include "core/Log.h"
 #include "nfs/ChunkReader.h"
 #include "io/TextureImport.h"
+#include "io/WorldLights.h"
 #include "io/WorldMesh.h"
 #include "io/WorldPlace.h"
 #include "io/WorldTexture.h"
@@ -1623,6 +1624,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     std::vector<std::vector<u8>> built(sectionCount);
     std::vector<std::vector<u32>> builtParts(sectionCount);
     ResetCollisionPass();
+    WorldLightsCount lightCount;
     for (size_t step = 0; step < sectionCount * 2; ++step) {
         const bool write = step >= sectionCount;
         const size_t i = step % sectionCount;
@@ -1748,8 +1750,9 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         // made again from the shipped one on every save.
         // Removed objects too: files written before their props were taken
         // out still spawn them (ponytail: rewritten on every save, 13 sections today).
+        // Moved ones too: a file written before the lamps' lights followed them (io/WorldLights.h) lacks them.
         if (!loaded->placementsChanged && !loaded->collisionChanged && loaded->placements.empty() &&
-            loaded->removedNatives.empty() && !meshes && !resized && !cut && !hosts)
+            loaded->removedNatives.empty() && loaded->movedNatives.empty() && !meshes && !resized && !cut && !hosts)
             continue;   // the file already says this
 
         // The stream holds the section as it shipped: the editor reads the
@@ -1780,6 +1783,9 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         if (underCut)
             LOG_INFO("collision: %zu ground polygons under raised added ground cut into %zu pieces", underCut, underPieces);
         if (!PatchCollision(*loaded, written, bytes, counts, report.error)) return false;
+        // The lamps' lights (io/WorldLights.h): appended at the end, the shipped pack padded where it stands.
+        if (loaded->info->streamParts <= 1 && !WriteSectionLights(world, *loaded, bytes, lightCount, report.error))
+            return false;
         // A texture section is streamed in parts, and the table says where
         // each ends. A file whose parts cannot be told is not written: the
         // game would read the larger levels from where they no longer are.
@@ -1796,6 +1802,9 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         built[i] = std::move(bytes);
         builtParts[i] = std::move(parts);
     }
+    if (lightCount.lightsAdded || lightCount.lightsRemoved)
+        LOG_INFO("NFS World lights: %zu lamp lights added, %zu shipped ones taken away", lightCount.lightsAdded,
+                 lightCount.lightsRemoved);
 
     // --- the section table -------------------------------------------------------
     // Each entry of chunk 0x34110 says at +0x5C in how many parts the file is

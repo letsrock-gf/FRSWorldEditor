@@ -14,6 +14,7 @@
 #include "core/Log.h"
 #include "io/CollisionEdit.h"
 #include "io/TextureImport.h"
+#include "io/WorldLights.h"
 #include "io/WorldMesh.h"
 #include "io/WorldTexture.h"
 #include "io/WorldWrite.h"

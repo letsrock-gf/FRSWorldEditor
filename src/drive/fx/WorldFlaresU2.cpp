@@ -195,6 +195,41 @@ size_t WorldFlaresU2::Load(const nfs::World& world) {
             }
         }
     }
+    // The objects placed in the editor, as the save writes them: their markers like any instance's (nfsw.exe
+    // 0x73A7A0 draws every drawn instance's).
+    for (const auto& loaded : world.Loaded()) {
+        if (!loaded || !loaded->info) continue;
+        for (const auto& placement : loaded->placements) {
+            const nfs::PlacedInstance& inst = placement.instance;
+            const Mat4& T = inst.transform;
+            const auto it = models.find(inst.modelHash);
+            if (it == models.end()) continue;
+            for (const ModelMarkers::Marker& m : it->second.markers) {
+                const Vec3 local{ m.pos[0] - it->second.pivot[0], m.pos[1] - it->second.pivot[1],
+                                  m.pos[2] - it->second.pivot[2] };
+                const Vec3 p = T.TransformPoint(local);
+                MarkerFlare mf;
+                LightFlareU2& f = mf.flare;
+                f.X = p.x; f.Y = p.y; f.Z = p.z;
+                f.Type = (int8_t)(m.iparam + 10);
+                f.Flags = 2;
+                f.DirX = 0.0f; f.DirY = 0.0f; f.DirZ = -1.0f;
+                if (m.iparam == 3) {
+                    f.Flags = 4;
+                    float dx = f.X - T.m[3][0], dy = f.Y - T.m[3][1];
+                    const float len = std::sqrt(dx * dx + dy * dy);
+                    if (len > 0.0f) { dx /= len; dy /= len; } else { dx = 1.0f; dy = 0.0f; }
+                    f.DirX = dx; f.DirY = dy; f.DirZ = 0.0f;
+                }
+                mf.list = m.iparam == 3 ? 1 : 0;
+                mf.section = loaded->info->number;
+                mf.origin[0] = T.m[3][0]; mf.origin[1] = T.m[3][1]; mf.origin[2] = T.m[3][2];
+                mf.radius = inst.radius;
+                mf.bounds = inst.WorldBounds();
+                markers_.push_back(mf);
+            }
+        }
+    }
     flareCount_ += markers_.size();
     return flareCount_;
 }
