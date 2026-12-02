@@ -210,6 +210,7 @@ void ReferenceImages::UpdateMenuChecks(HMENU menu) {
 void ReferenceImages::OnRegionLoaded() {
     images_.clear();
     undo_.clear();
+    redo_.clear();
     dragging_ = false;
     Load();
     ++version_;
@@ -218,6 +219,7 @@ void ReferenceImages::OnRegionLoaded() {
 void ReferenceImages::OnRegionClosed() {
     images_.clear();
     undo_.clear();
+    redo_.clear();
     dragging_ = false;
     ReleaseGpu();
     ++version_;
@@ -328,15 +330,28 @@ void ReferenceImages::Remember() {
 
 bool ReferenceImages::UndoLatest() {
     if (undo_.empty()) return false;
-    UndoStep step = std::move(undo_.back());
-    undo_.pop_back();
+    Swap(undo_, redo_);
+    Status(L"Undone: a reference image change.");
+    return true;
+}
+
+bool ReferenceImages::RedoLatest() {
+    if (redo_.empty()) return false;
+    Swap(redo_, undo_);
+    Status(L"Redone: a reference image change.");
+    return true;
+}
+
+void ReferenceImages::Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to) {
+    // The list as it is now, taken as Remember takes it, under the step's stamp.
+    UndoStep step = std::move(from.back());
+    from.pop_back();
+    to.push_back({ step.stamp, images_, Selected() });
     dragging_ = false;
     images_ = std::move(step.images);
     Select(step.selected >= 0 && (size_t)step.selected < images_.size() ? step.selected : -1);
     ++version_;
     Save();
-    Status(L"Reference image change undone.");
-    return true;
 }
 
 void ReferenceImages::Changed() {

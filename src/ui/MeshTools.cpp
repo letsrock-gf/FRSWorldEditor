@@ -260,6 +260,8 @@ bool MeshTools::Begin() {
     selected_.clear();
     undo_.clear();
     undoStamps_.clear();
+    redo_.clear();
+    redoStamps_.clear();
     dragging_ = false;
     active_ = true;
     Renderer().ClearSelection();
@@ -287,6 +289,8 @@ void MeshTools::Stop(bool restore) {
     selected_.clear();
     undo_.clear();
     undoStamps_.clear();
+    redo_.clear();
+    redoStamps_.clear();
     Renderer().SetToolOverlay({}, {}, this);
     if (host_.menuChecks) host_.menuChecks();
 }
@@ -332,6 +336,8 @@ void MeshTools::Finish() {
     selected_.clear();
     undo_.clear();
     undoStamps_.clear();
+    redo_.clear();
+    redoStamps_.clear();
     Renderer().SetToolOverlay({}, {}, this);
     LOG_INFO("mesh edit: %s written through %S", modelName_.c_str(), objPath.c_str());
     host_.importQuietly(objPath);
@@ -407,12 +413,28 @@ bool MeshTools::UndoLatest() {
 void MeshTools::Undo() {
     if (dragging_) return;
     if (undo_.empty()) { Status(L"Nothing to undo in this mesh edit."); return; }
+    // The shape as it is now goes to the redo side under the step's stamp.
+    redo_.push_back(std::move(world_));
+    redoStamps_.push_back(undoStamps_.empty() ? 0 : undoStamps_.back());
     world_ = std::move(undo_.back());
     undo_.pop_back();
     if (!undoStamps_.empty()) undoStamps_.pop_back();
     Push();
     UpdateOverlay();
-    Status(L"Mesh edit: one step back.");
+    Status(L"Undone: one mesh edit step.");
+}
+
+bool MeshTools::RedoLatest() {
+    if (!active_ || dragging_ || redo_.empty()) return false;
+    undo_.push_back(std::move(world_));
+    undoStamps_.push_back(redoStamps_.back());
+    world_ = std::move(redo_.back());
+    redo_.pop_back();
+    redoStamps_.pop_back();
+    Push();
+    UpdateOverlay();
+    Status(L"Redone: one mesh edit step.");
+    return true;
 }
 
 bool MeshTools::GizmoPivot(Vec3& pivot) {
@@ -639,8 +661,12 @@ bool MeshTools::KeyDown(WPARAM key, bool repeat) {
             if (collision_ && !repeat && ::GetKeyState(VK_CONTROL) >= 0) { FillCollision(); return true; }
             return false;
         case 'Z':
+        case 'Y':
+            // Ctrl+Z back, Ctrl+Y or Ctrl+Shift+Z forward, through the whole
+            // editor's order.
             if (::GetKeyState(VK_CONTROL) < 0) {
-                undo::UndoLatest();
+                if (key == 'Y' || ::GetKeyState(VK_SHIFT) < 0) undo::RedoLatest();
+                else undo::UndoLatest();
                 if (collision_) CatchUp();
                 return true;
             }
@@ -1589,8 +1615,12 @@ void MeshTools::OnRegionLoaded() {
     check(std::fabs(now.x - original_[vertex].x - 1.0f) < 1e-3f && std::fabs(now.z - original_[vertex].z - 0.5f) < 1e-3f,
           "the parsed model follows the gizmo");
     check(undo_.size() == 1, "one undo step recorded");
+    const std::vector<Vec3> afterMove = world_;
     Undo();
     check(SameShape(world_, original_), "undo puts it back");
+    check(RedoLatest() && SameShape(world_, afterMove), "redo puts the move back");
+    Undo();
+    check(SameShape(world_, original_) && redo_.size() == 1, "undo again, one step to redo");
     GizmoChanged(moved, false, true);
     GizmoChanged(moved, true, true);
 
@@ -1936,6 +1966,8 @@ bool MeshTools::BuildCollision(std::vector<collision::PolygonRef> seed) {
     selected_.clear();
     undo_.clear();
     undoStamps_.clear();
+    redo_.clear();
+    redoStamps_.clear();
     dragging_ = false;
     collisionUndone_ = editor.StepsUndone();
     if (!resumed) collisionSteps_ = false;

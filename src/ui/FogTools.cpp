@@ -91,6 +91,7 @@ void FogTools::UpdateMenuChecks(HMENU menu) {
 
 void FogTools::OnRegionLoaded() {
     undo_.clear();
+    redo_.clear();
     plan_ = {};
     nfs::World* world = host_.world ? host_.world() : nullptr;
     if (!world || !host_.gameFolder) return;
@@ -140,12 +141,25 @@ void FogTools::Changed(const io::FogPlan& before) {
     Commit();
 }
 
+// Undo and redo swap the plan in hand with the step's: what is left behind is
+// the step for going the other way, under the same stamp.
 bool FogTools::UndoLatest() {
     if (undo_.empty()) return false;
+    redo_.push_back({ undo_.back().stamp, plan_ });
     plan_ = undo_.back().before;
     undo_.pop_back();
     Commit();
-    Status(L"Fog change taken back.");
+    Status(L"Undone: a fog change.");
+    return true;
+}
+
+bool FogTools::RedoLatest() {
+    if (redo_.empty()) return false;
+    undo_.push_back({ redo_.back().stamp, plan_ });
+    plan_ = redo_.back().before;
+    redo_.pop_back();
+    Commit();
+    Status(L"Redone: a fog change.");
     return true;
 }
 

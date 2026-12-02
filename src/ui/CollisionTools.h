@@ -54,6 +54,12 @@ public:
     // Edit > Undo and Ctrl+Z of the whole editor: this tool's own unfinished
     // step first, then the latest step of whichever part made it.
     void UndoCommand() { Undo(); }
+    // Edit > Redo, Ctrl+Y and Ctrl+Shift+Z: a move in hand is dropped first,
+    // then the step undone last is put back, whichever part undid it.
+    void RedoCommand() { Redo(); }
+    // A point of a barrier being drawn or a move in hand: Ctrl+Z has
+    // something to take back even when no part has a step.
+    bool UnfinishedStep() const { return moving_ || !points_.empty(); }
 
     // The command Ctrl+Z sends (Collision > Undo), for a tool that takes it first.
     static constexpr int kUndoCommand = 44004;
@@ -89,6 +95,9 @@ public:
     // ---- UndoParticipant (ui/UndoRegistry.h): collision and placements
     u64 LatestUndoStamp() const override;
     bool UndoLatest() override;
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    bool RedoLatest() override;
+    void ClearRedo() override;
 
     // ---- ViewportTool
     bool MouseDown(int x, int y, WPARAM keys) override;
@@ -132,6 +141,10 @@ private:
     struct Step { StepKind kind; u64 stamp; };   // stamp: the editor-wide undo order
     std::vector<Step> history_;
     std::vector<PlacementState> placementUndo_;
+    // Steps undone, the last undone at the back, with their own stamps; the
+    // collision editor keeps the packs, these the placements as they were.
+    std::vector<Step> redo_;
+    std::vector<PlacementState> placementRedo_;
     PlacementState settled_;          // the placements as they last came to rest
     size_t settledSignature_ = 0;
     u64 seenRecorded_ = 0, seenUndone_ = 0;
@@ -153,6 +166,7 @@ private:
     void SelectCopies();
     void FlipSelection();
     void Undo();
+    void Redo();
 
     bool BeginMove();
     void UpdateMove(int x, int y);

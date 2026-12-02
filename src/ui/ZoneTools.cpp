@@ -652,10 +652,19 @@ void ZoneTools::Tick(float deltaSeconds) {
         moved[0].x += 5.0f;
         std::wstring error;
         const bool written = WriteOutline((size_t)selected_, moved, error);
+        bool writtenExists = false;
+        const std::vector<u8> asWritten = readAll(path, writtenExists);
         const bool undone = undo::UndoLatest();
         const std::vector<u8> now = readAll(path, exists);
         LOG_INFO("zone cornertest: undo written %d undone %d, file before %d after %d -- %s", written, undone, existed,
                  exists, written && undone && exists == existed && now == was ? "PASSED" : "FAILED");
+        // Ctrl+Y: the file must be as the edit wrote it again.
+        const bool redone = undo::RedoLatest();
+        bool againExists = false;
+        const std::vector<u8> again = readAll(path, againExists);
+        LOG_INFO("zone cornertest: redo %d, file as written %d -- %s", redone,
+                 againExists == writtenExists && again == asWritten,
+                 redone && againExists == writtenExists && again == asWritten ? "PASSED" : "FAILED");
     }
     if (!std::getenv("FRS_ZONE_SELFTEST") || !world || clock < 10.0f || stage > 1) return;
     const auto numberOf = [&](const char* name) -> u32 {
@@ -744,27 +753,42 @@ void ZoneTools::EditRows(std::vector<EditsPanel::ExtraRow>& rows) {
 void ZoneTools::RememberSpan(const std::wstring& key) {
     const std::wstring folder = host_.modelsFolder ? host_.modelsFolder() : L"";
     if (folder.empty()) return;
+    UndoStep step = ReadSpan(folder + L"\\" + key + L".frssection");
+    step.stamp = groupStamp_ ? groupStamp_ : undo::NextStamp();
+    undo_.push_back(std::move(step));
+}
+
+ZoneTools::UndoStep ZoneTools::ReadSpan(const std::wstring& path) const {
     UndoStep step;
-    step.path = folder + L"\\" + key + L".frssection";
+    step.path = path;
     std::ifstream in(step.path, std::ios::binary);
     step.existed = in.good();
     if (step.existed) step.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     step.zone = selected_;
     step.vertex = vertex_;
-    step.stamp = groupStamp_ ? groupStamp_ : undo::NextStamp();
-    undo_.push_back(std::move(step));
+    return step;
 }
 
-bool ZoneTools::UndoLatest() {
-    if (undo_.empty()) return false;
-    const u64 stamp = undo_.back().stamp;
+bool ZoneTools::UndoLatest() { return !undo_.empty() && Swap(undo_, redo_, true); }
+
+bool ZoneTools::RedoLatest() { return !redo_.empty() && Swap(redo_, undo_, false); }
+
+bool ZoneTools::Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to, bool undoing) {
+    const u64 stamp = from.back().stamp;
     UndoStep step;
     bool ok = true;
+    // Each file as it is now, read once the way RememberSpan reads it: the
+    // step for going back the other way, under the same stamp.
+    std::vector<UndoStep> other;
     // Every write of the step, newest first (one file written twice ends as
     // it was before the first).
-    while (!undo_.empty() && undo_.back().stamp == stamp) {
-        step = undo_.back();
-        undo_.pop_back();
+    while (!from.empty() && from.back().stamp == stamp) {
+        step = from.back();
+        from.pop_back();
+        if (std::none_of(other.begin(), other.end(), [&](const UndoStep& o) { return o.path == step.path; })) {
+            other.push_back(ReadSpan(step.path));
+            other.back().stamp = stamp;
+        }
         if (step.existed) {
             std::ofstream out(step.path, std::ios::binary | std::ios::trunc);
             out.write((const char*)step.bytes.data(), (std::streamsize)step.bytes.size());
@@ -773,7 +797,12 @@ bool ZoneTools::UndoLatest() {
             ok = (::DeleteFileW(step.path.c_str()) != FALSE || ::GetLastError() == ERROR_FILE_NOT_FOUND) && ok;
         }
     }
-    if (!ok) { Status(L"The zone edit could not be undone: its file is not writable."); return false; }
+    if (!ok) {
+        Status(undoing ? L"The zone edit could not be undone: its file is not writable."
+                       : L"The zone edit could not be redone: its file is not writable.");
+        return false;
+    }
+    for (UndoStep& o : other) to.push_back(std::move(o));
     const bool wasEditing = editing_;
     if (host_.reopenRegion) host_.reopenRegion();
     shown_ = true;
@@ -782,7 +811,7 @@ bool ZoneTools::UndoLatest() {
     vertex_ = wasEditing ? step.vertex : -1;
     UpdateOverlay();
     if (host_.menuChecks) host_.menuChecks();
-    Status(L"Zone edit undone.");
+    Status(undoing ? L"Undone: a zone edit." : L"Redone: a zone edit.");
     return true;
 }
 

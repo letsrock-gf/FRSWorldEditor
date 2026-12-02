@@ -734,24 +734,52 @@ public:
     void ResetHistory() {
         for (const UndoState& state : undo_) DropBackup(state);
         undo_.clear();
+        ClearRedo();
         settled_ = Capture();
         historyReady_ = true;
     }
 
     u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
 
-    bool UndoLatest() override {
-        if (undo_.empty()) return false;
-        if (!undo_.back().filesBackup.empty()) {
+    void ClearRedo() override {
+        for (const UndoState& state : redo_) DropBackup(state);
+        redo_.clear();
+    }
+
+    bool UndoLatest() override { return !undo_.empty() && StepAcross(undo_, redo_, true); }
+    bool RedoLatest() override { return !redo_.empty() && StepAcross(redo_, undo_, false); }
+
+    // Undo and redo are one move: the newest step of `from` is put in force,
+    // and what was in force goes on `to` under the same stamp, taken with the
+    // same Capture (and, for a bake, the same copy of the files) that made the
+    // step. `undoing` only words the messages.
+    bool StepAcross(std::vector<UndoState>& from, std::vector<UndoState>& to, bool undoing) {
+        UndoState other = Capture();
+        other.stamp = from.back().stamp;
+        other.label = from.back().label;
+        const wchar_t* verb = undoing ? L"Undo" : L"Redo";
+        if (!from.back().filesBackup.empty()) {
             // A bake: its files go back first, then the region is read again.
-            const UndoState& step = undo_.back();
+            const UndoState& step = from.back();
             if (ModelsSignature() != step.filesAfter &&
                 ::MessageBoxW(app_.Window(),
-                              (L"Undo \"" + step.label + L"\"?\n\nThe world's files changed after it (something else was "
-                               L"written since). Undoing puts all of them back as they were before it.").c_str(),
+                              (std::wstring(verb) + L" \"" + step.label + L"\"?\n\nThe world's files changed after " +
+                               (undoing ? L"it" : L"it was undone") + L" (something else was written since). " +
+                               (undoing ? L"Undoing puts all of them back as they were before it."
+                                        : L"Redoing puts all of them back as they were after it.")).c_str(),
                               L"FRS World Editor - Roads", MB_ICONQUESTION | MB_OKCANCEL) != IDOK)
                 return true;
+            // The files as they are now, for going back the other way.
+            other.filesBackup = BackupModels();
+            if (other.filesBackup.empty()) {
+                app_.Message(std::wstring(L"No copy of the world's files could be made, so this could not be ") +
+                                 (undoing ? L"redone" : L"undone") + L" afterwards. Nothing was changed; the log has why.",
+                             MB_ICONWARNING);
+                return true;
+            }
             if (!RestoreModels(step.filesBackup)) {
+                DropBackup(other);
                 app_.Message(L"The world's files could not all be put back; the log has why.", MB_ICONWARNING);
                 return true;
             }
@@ -764,14 +792,15 @@ public:
                 for (size_t s = 0; s < world->Loaded().size(); ++s)
                     if (nfs::LoadedSection* section = world->MutableLoaded(s)) section->placementsChanged = true;
                 if (!app_.SaveEdits()) {
+                    DropBackup(other);
                     app_.Message(L"The edit list was put back, but the game's files could not be written from it; "
                                  L"the log has why. Save again to retry.", MB_ICONWARNING);
                     return true;
                 }
             }
         }
-        UndoState state = std::move(undo_.back());
-        undo_.pop_back();
+        UndoState state = std::move(from.back());
+        from.pop_back();
         DropBackup(state);
         const std::wstring label = state.label;
         network_ = std::move(state.network);
@@ -799,9 +828,13 @@ public:
         SaveGround();
         SaveFitted();
         settled_ = Capture();
+        // How the files look now, everything written: anything else writing
+        // there before the step goes back the other way is then noticed.
+        if (!other.filesBackup.empty()) other.filesAfter = ModelsSignature();
+        to.push_back(std::move(other));
         app_.RebuildTree();
         app_.UpdateMenuChecks();
-        app_.Status(L"Undone: " + label);
+        app_.Status((undoing ? L"Undone: " : L"Redone: ") + label);
         return true;
     }
 
@@ -1061,6 +1094,27 @@ public:
         if (id == CollisionTools::kUndoCommand) {
             if (undo::Latest() != this) return false;
             return UndoLatest();
+        }
+        // The scripted redo check (tools\nfsw\test_redo.ps1): a road node moved
+        // 3 m as one edit, and what the roads hold now.
+        if ((id == undo::kTestRoadCommand || id == undo::kTestStateCommand) && std::getenv("FRS_TEST_REDO") &&
+            app_.World()) {
+            if (id == undo::kTestRoadCommand) {
+                if (network_.Nodes().empty()) network_.AddNode({ 0.0f, 0.0f, 0.0f });
+                else network_.FindNode(network_.Nodes().front().id)->position.x += 3.0f;
+                Changed(true);
+                LOG_INFO("redo test: road node %u moved", network_.Nodes().front().id);
+                return true;
+            }
+            u64 hash = 1469598103934665603ull;
+            for (const roads::Node& node : network_.Nodes()) {
+                const float xyz[3] = { node.position.x, node.position.y, node.position.z };
+                for (size_t i = 0; i < sizeof(xyz); ++i) hash = (hash ^ ((const u8*)xyz)[i]) * 1099511628211ull;
+            }
+            LOG_INFO("redo test: roads %zu nodes %zu segments, %016llx, %zu to undo, %zu to redo",
+                     network_.Nodes().size(), network_.Segments().size(), (unsigned long long)hash, undo_.size(),
+                     redo_.size());
+            return false;
         }
         switch (id) {
             case ID_VIEW_ROADS:
@@ -8190,6 +8244,9 @@ private:
     nfs::routes::Graph graph_;
     std::set<u16> ourRoutes_;
     std::vector<UndoState> undo_;
+    // Steps undone, the last undone at the back: the state as it was when each
+    // was undone (for a bake, a copy of the files as they were after it).
+    std::vector<UndoState> redo_;
     UndoState settled_;
     bool historyReady_ = false;
     std::wstring historyRegion_;

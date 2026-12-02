@@ -96,6 +96,9 @@ public:
     // ---- UndoParticipant: the steps of the mesh being edited
     u64 LatestUndoStamp() const override { return active_ && !undoStamps_.empty() ? undoStamps_.back() : 0; }
     bool UndoLatest() override;
+    u64 LatestRedoStamp() const override { return active_ && !redoStamps_.empty() ? redoStamps_.back() : 0; }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); redoStamps_.clear(); }
 
 private:
     enum class Pick { Vertex, Edge, Face };
@@ -164,6 +167,8 @@ private:
     std::set<u32> selected_;       // welds, edges or faces, by the pick mode
     std::vector<std::vector<Vec3>> undo_;
     std::vector<u64> undoStamps_;      // one per undo_ step, from undo::NextStamp()
+    std::vector<std::vector<Vec3>> redo_;   // the shape as it was when each step was undone
+    std::vector<u64> redoStamps_;      // one per redo_ step: its stamp before it was undone
 
     // Picking by area: a press over nothing starts it, a move of a few
     // pixels makes it a box, the release takes what lies inside.

@@ -319,6 +319,7 @@ void AppendStrip(const std::vector<Vec3>& left, const std::vector<Vec3>& right, 
 void Editor::SetWorld(nfs::World* world) {
     world_ = world;
     undo_.clear();
+    redo_.clear();
     log_.clear();
     openStep_ = false;
     touched_.clear();
@@ -382,17 +383,45 @@ bool Editor::Undo() {
         for (Step& other : undo_)
             if (other.logIndex > step.logIndex) --other.logIndex;
     }
+    redo_.push_back(SwapPacks(step));
+    LOG_INFO("collision: undid \"%S\"", step.label.c_str());
+    return true;
+}
+
+bool Editor::Redo() {
+    if (redo_.empty() || !world_) return false;
+    if (moving_) EndMove(false);
+    // The step before it gets its log entry now, so the entries stay in order.
+    FinishOpenStep();
+    Step step = std::move(redo_.back());
+    redo_.pop_back();
+    undo_.push_back(SwapPacks(step));
+    // Open, so its entry is made from the packs as they were before it and as
+    // they are now -- the same way a step drawn by hand gets its entry.
+    openStep_ = true;
+    if (undo_.size() > 50) undo_.erase(undo_.begin());
+    LOG_INFO("collision: redid \"%S\"", step.label.c_str());
+    return true;
+}
+
+Editor::Step Editor::SwapPacks(Step& step) {
+    // The packs as they are now, taken the way Remember takes them, are the
+    // step for going back the other way.
+    Step other;
+    other.label = step.label;
+    other.logged = step.logged;
     for (PackState& state : step.packs) {
         nfs::CollisionPack* pack = Pack(state.section, state.pack);
         nfs::LoadedSection* loaded = world_->MutableLoaded(state.section);
         if (!pack || !loaded) continue;
+        other.packs.push_back({ state.section, state.pack, *pack, loaded->collisionChanged,
+                                loaded->changedCollisionPacks });
         *pack = std::move(state.data);
         loaded->collisionChanged = state.sectionChanged;
         loaded->changedCollisionPacks = state.changedPacks;
         Touch(state.section, state.pack);
     }
-    LOG_INFO("collision: undid \"%S\"", step.label.c_str());
-    return true;
+    return other;
 }
 
 std::vector<std::pair<u32, u32>> Editor::PacksFor(const nfs::CollisionPolygon& polygon) const {
@@ -846,6 +875,7 @@ size_t Editor::RevertLog(const std::vector<size_t>& entries, std::wstring& summa
     for (auto it = going.rbegin(); it != going.rend(); ++it)
         if (*it < log_.size()) { log_.erase(log_.begin() + (long long)*it); ++removed; }
     undo_.clear();
+    redo_.clear();
     summary += std::to_wstring(removed) + L" collision edit(s) taken back, " + std::to_wstring(rebuilt) +
                L" pack(s) rebuilt from the game's own.\n";
     LOG_INFO("collision: %zu log entries reverted, %zu packs rebuilt", removed, rebuilt);
@@ -968,7 +998,8 @@ void Editor::EndMove(bool keep) {
     if (keep) {
         for (const PolygonRef& ref : moveRefs_) Changed(ref.section, ref.pack);
     } else if (!undo_.empty()) {
-        Undo();
+        // A cancelled move is no step: nothing of it is left to redo.
+        if (Undo()) redo_.pop_back();
     }
     moveRefs_.clear();
     moveStart_.clear();

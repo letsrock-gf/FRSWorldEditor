@@ -71,6 +71,9 @@ public:
     // ---- UndoParticipant
     u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
     bool UndoLatest() override;
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); }
 
 private:
     struct Entry {
@@ -112,6 +115,10 @@ private:
 
     struct UndoStep { u64 stamp = 0; std::vector<io::RegionImport> imports; };
     std::vector<UndoStep> undo_;
+    std::vector<UndoStep> redo_;      // the imports as they were when each step was undone
+    // Puts the newest step of `from` in force (moving, or applying and reopening),
+    // leaving the imports as they were on `to`. `undoing` only words the status.
+    bool Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to, bool undoing);
     std::wstring undoRegion_;         // the steps are kept across the reopen a change does
 
     bool dragging_ = false;

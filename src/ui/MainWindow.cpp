@@ -509,6 +509,12 @@ LRESULT MainWindow::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_INITMENUPOPUP:
+            // Also sent by TranslateAccelerator before Ctrl+Z or Ctrl+Y runs
+            // its menu item, so the keys follow the same greying.
+            UpdateUndoMenu((HMENU)wParam);
+            break;
+
         case WM_COMMAND:
             // Each command is a step of its own even when no frame is drawn
             // between them (a minimized window gets no Tick): the state before
@@ -1218,6 +1224,7 @@ void MainWindow::OnCommand(int id, int notification, HWND control) {
     }
     for (auto& extension : extensions_)
         if (extension->OnCommand(id)) return;
+    if (TestRedoCommand(id)) return;
     if (id == kViewSkyCommand) {
         viewport_.GetRenderer().SetSkyVisible(!viewport_.GetRenderer().SkyVisible());
         UpdateMenuChecks();
@@ -3173,6 +3180,7 @@ void MainWindow::TrackEdits() {
     undoStamps_.push_back(undo::NextStamp());
     if (undo_.size() > 200) { undo_.erase(undo_.begin()); undoStamps_.erase(undoStamps_.begin()); }
     redo_.clear();
+    redoStamps_.clear();
     current_ = std::move(now);
 }
 
@@ -3192,23 +3200,70 @@ u64 MainWindow::LatestUndoStamp() const {
 bool MainWindow::UndoLatest() {
     TrackEdits();
     if (!world_ || undo_.empty()) return false;
+    // The objects as they are now go to the redo side under the step's own
+    // stamp, so the editor-wide order puts it back in its place.
     redo_.push_back(std::move(current_));
+    redoStamps_.push_back(undoStamps_.back());
     current_ = std::move(undo_.back());
     undo_.pop_back();
     undoStamps_.pop_back();
     ApplyEditSnapshot(current_);
-    SetStatusText(2, Format(L"Undone (%zu more)", undo_.size()));
+    SetStatusText(2, Format(L"Undone: an object edit (%zu more to undo)", undo_.size()));
     return true;
 }
 
-void MainWindow::Redo() {
-    if (!world_ || redo_.empty()) { SetStatusText(2, L"Nothing to redo"); return; }
+bool MainWindow::RedoLatest() {
+    if (!world_ || redo_.empty()) return false;
     undo_.push_back(std::move(current_));
-    undoStamps_.push_back(undo::NextStamp());
+    undoStamps_.push_back(redoStamps_.back());
     current_ = std::move(redo_.back());
     redo_.pop_back();
+    redoStamps_.pop_back();
     ApplyEditSnapshot(current_);
-    SetStatusText(2, Format(L"Redone (%zu more)", redo_.size()));
+    SetStatusText(2, Format(L"Redone: an object edit (%zu more to redo)", redo_.size()));
+    return true;
+}
+
+// Ctrl+Y and Ctrl+Shift+Z: the step undone last, of whichever part undid it.
+void MainWindow::Redo() {
+    if (collisionTools_) { collisionTools_->RedoCommand(); return; }
+    if (!undo::RedoLatest()) SetStatusText(2, L"Nothing to redo");
+}
+
+void MainWindow::UpdateUndoMenu(HMENU menu) {
+    // Asking the parts for their stamps also records an edit just finished.
+    const bool canUndo = undo::Latest() || (collisionTools_ && collisionTools_->UnfinishedStep());
+    const bool canRedo = undo::LatestRedo() != nullptr;
+    ::EnableMenuItem(menu, ID_EDIT_UNDO, MF_BYCOMMAND | (canUndo ? MF_ENABLED : MF_GRAYED));
+    ::EnableMenuItem(menu, ID_EDIT_REDO, MF_BYCOMMAND | (canRedo ? MF_ENABLED : MF_GRAYED));
+}
+
+bool MainWindow::TestRedoCommand(int id) {
+    if (!std::getenv("FRS_TEST_REDO") || !world_) return false;
+    if (id == undo::kTestStateCommand) {
+        TrackEdits();
+        LOG_INFO("redo test: objects %016llx, %zu to undo, %zu to redo", (unsigned long long)EditHashOf(*world_),
+                 undo_.size(), redo_.size());
+        return true;
+    }
+    if (id != undo::kTestPlaceCommand) return false;
+    // A copy of the first object the region stores, 5 m east of it, placed the
+    // way the Library places one: TrackEdits makes it a step.
+    const auto& loaded = world_->Loaded();
+    for (size_t s = 0; s < loaded.size(); ++s) {
+        const nfs::Scenery& scenery = loaded[s]->scenery;
+        if (world_->IsLibrary(*loaded[s])) continue;
+        for (const nfs::SceneryInstance& instance : scenery.instances) {
+            const u32 hash = scenery.ModelHash(instance);
+            if (!hash || !world_->FindModel(hash) || !loaded[s]->HoldsModel(hash)) continue;
+            const Vec3 at{ instance.transform.m[3][0] + 5.0f, instance.transform.m[3][1], instance.transform.m[3][2] };
+            PlaceModel(hash, false, s, at);
+            LOG_INFO("redo test: placed %08x in loaded section %zu at %.1f %.1f %.1f", hash, s, at.x, at.y, at.z);
+            return true;
+        }
+    }
+    LOG_WARN("redo test: no object to copy");
+    return true;
 }
 
 // --- clip and detail --------------------------------------------------------------
@@ -3364,6 +3419,7 @@ void MainWindow::CloseRegion() {
     undo_.clear();
     undoStamps_.clear();
     redo_.clear();
+    redoStamps_.clear();
     haveCurrent_ = false;
     for (auto& extension : extensions_) extension->OnRegionClosed();
     properties_.ForgetPictures();

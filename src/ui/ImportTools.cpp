@@ -231,7 +231,7 @@ void ImportTools::Load() {
 void ImportTools::OnRegionLoaded() {
     nfs::World* world = World();
     const std::wstring region = world ? world->Region() : L"";
-    if (region != undoRegion_) undo_.clear();
+    if (region != undoRegion_) { undo_.clear(); redo_.clear(); }
     undoRegion_ = region;
     dragging_ = false;
     Load();
@@ -374,10 +374,18 @@ void ImportTools::Remember() {
     if (undo_.size() > 50) undo_.erase(undo_.begin());
 }
 
-bool ImportTools::UndoLatest() {
-    if (undo_.empty()) return false;
-    UndoStep step = std::move(undo_.back());
-    undo_.pop_back();
+bool ImportTools::UndoLatest() { return !undo_.empty() && Swap(undo_, redo_, true); }
+
+bool ImportTools::RedoLatest() { return !redo_.empty() && Swap(redo_, undo_, false); }
+
+bool ImportTools::Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to, bool undoing) {
+    UndoStep step = std::move(from.back());
+    from.pop_back();
+    // The imports as they are now, taken as Remember takes them, under the
+    // step's own stamp: the step for going back the other way.
+    UndoStep other;
+    other.stamp = step.stamp;
+    for (const Entry& e : entries_) other.imports.push_back(e.import);
     dragging_ = false;
     const int selected = Selected();
     // Only where they are shown changed: nothing to bake.
@@ -387,15 +395,19 @@ bool ImportTools::UndoLatest() {
     if (sameBake) {
         for (size_t i = 0; i < entries_.size(); ++i) entries_[i].import = step.imports[i];
         SaveShown();
-        Status(L"Imported region moved back.");
+        to.push_back(std::move(other));
+        Status(undoing ? L"Undone: the imported region moved back." : L"Redone: the imported region moved again.");
         return true;
     }
     std::wstring why;
     if (Apply(step.imports, why)) {
+        to.push_back(std::move(other));
         selectAfterReopen_ = selected >= 0 && (size_t)selected < step.imports.size() ? selected : -1;
-        Status(L"Imported region change undone; the region opens again.");
+        Status(undoing ? L"Undone: the imported region change; the region opens again."
+                       : L"Redone: the imported region change; the region opens again.");
     } else {
-        Status(L"Could not undo the imported region change: " + why);
+        Status((undoing ? L"Could not undo the imported region change: " : L"Could not redo the imported region change: ") +
+               why);
     }
     return true;
 }

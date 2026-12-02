@@ -254,7 +254,16 @@ private:
     // objects' part of it: placements, and the map's own objects removed or moved.
     u64  LatestUndoStamp() const override;
     bool UndoLatest() override;
+    u64  LatestRedoStamp() const override { return redoStamps_.empty() ? 0 : redoStamps_.back(); }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); redoStamps_.clear(); }
+    // Edit > Undo and Edit > Redo greyed when there is nothing to take back
+    // or put back, asked as the Edit menu opens.
+    void UpdateUndoMenu(HMENU menu);
+    // The scripted redo check (undo::kTestPlaceCommand, kTestStateCommand).
+    bool TestRedoCommand(int id);
     std::vector<u64> undoStamps_;      // one per step in undo_, from undo::NextStamp()
+    std::vector<u64> redoStamps_;      // one per step in redo_: the stamp the step had before it was undone
     std::vector<EditSnapshot> undo_, redo_;
     EditSnapshot current_;
     bool haveCurrent_ = false;

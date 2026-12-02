@@ -42,13 +42,16 @@ public:
     bool OnCommand(int id) override;
     void UpdateMenuChecks(HMENU menu) override;
     void OnRegionLoaded() override;
-    void OnRegionClosed() override { plan_ = {}; undo_.clear(); }
+    void OnRegionClosed() override { plan_ = {}; undo_.clear(); redo_.clear(); }
     void DrawHud(float x, float y, float width, float height) override;
     void Tick(float deltaSeconds) override;   // FRS_FOG_SELFTEST only
 
     // ---- UndoParticipant
     u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
     bool UndoLatest() override;
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); }
 
 private:
     struct Step { u64 stamp = 0; io::FogPlan before; };
@@ -68,6 +71,7 @@ private:
     io::FogPlan editStart_;            // the plan when the widget being dragged was taken hold of
     std::vector<u8> shipped_;          // the region file as shipped: the looks a neighbourhood starts from
     std::vector<Step> undo_;
+    std::vector<Step> redo_;   // `before` here is the plan as it was when the step was undone
     std::wstring lastMessage_;
     int selfTest_ = 0;
 };

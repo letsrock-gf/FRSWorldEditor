@@ -48,6 +48,10 @@ public:
     // before the edit (or removes it, when there was none) and reopens.
     u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
     bool UndoLatest() override;
+    // Redo writes the files back as they were when the step was undone.
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); }
 
     static constexpr int kShowCommand = 44801;
     static constexpr int kFitCommand = 44802;
@@ -123,6 +127,11 @@ private:
         int zone = -1, vertex = -1; // picked again after the undo
     };
     std::vector<UndoStep> undo_;
+    std::vector<UndoStep> redo_;
     void RememberSpan(const std::wstring& key);   // before writing <key>.frssection
+    UndoStep ReadSpan(const std::wstring& path) const;   // a span file as it is now, as a step
+    // Writes back every file of the newest step of `from`, leaving them as
+    // they were on `to`, and reopens. `undoing` only words the status.
+    bool Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to, bool undoing);
     u64 groupStamp_ = 0;   // several writes taken back by one Ctrl+Z
 };

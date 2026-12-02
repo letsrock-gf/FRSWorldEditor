@@ -756,6 +756,50 @@ bool CollisionTools::OnCommand(int id) {
         case kIdWall:    StartTool(mode_ == Mode::Wall ? Mode::None : Mode::Wall);       return true;
         case kIdGround:  StartTool(mode_ == Mode::Ground ? Mode::None : Mode::Ground);   return true;
         case kIdUndo:    Undo(); return true;
+        case undo::kTestCollisionCommand: {
+            // The scripted redo check: a 4 m square of ground just above the
+            // first collision polygon of the region, as one step.
+            nfs::World* world = World();
+            if (!std::getenv("FRS_TEST_REDO") || !world) return false;
+            for (const auto& section : world->Loaded())
+                for (const nfs::CollisionPack& pack : section->collision)
+                    for (const nfs::CollisionPolygon& ground : pack.polygons) {
+                        // Barriers keep no height; ground does.
+                        if (ground.barrier || ground.wall) continue;
+                        const Vec3 c = ground.corners[0] + Vec3{ 0.0f, 0.0f, 0.3f };
+                        const Vec3 square[4] = { c, c + Vec3{ 4.0f, 0.0f, 0.0f }, c + Vec3{ 4.0f, 4.0f, 0.0f },
+                                                 c + Vec3{ 0.0f, 4.0f, 0.0f } };
+                        const auto added = editor_.Add({ collision::MakeGround(square, 4, nfs::kSurfaceRoad) },
+                                                       L"redo test ground");
+                        RefreshAfterEdit();
+                        LOG_INFO("redo test: collision square at %.1f %.1f %.1f, %zu polygons added", c.x, c.y, c.z,
+                                 added.size());
+                        return true;
+                    }
+            LOG_WARN("redo test: no collision polygon to put the square on");
+            return true;
+        }
+        case undo::kTestStateCommand: {
+            // Every polygon of the loaded collision, hashed; false so that the
+            // other parts log theirs too.
+            nfs::World* world = World();
+            if (!std::getenv("FRS_TEST_REDO") || !world) return false;
+            u64 hash = 1469598103934665603ull;
+            size_t count = 0;
+            const auto mix = [&hash](const void* data, size_t size) {
+                for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const u8*)data)[i]) * 1099511628211ull;
+            };
+            for (const auto& section : world->Loaded())
+                for (const nfs::CollisionPack& pack : section->collision)
+                    for (const nfs::CollisionPolygon& polygon : pack.polygons) {
+                        mix(polygon.corners, sizeof(polygon.corners));
+                        mix(&polygon.surface, sizeof(polygon.surface));
+                        ++count;
+                    }
+            LOG_INFO("redo test: collision %zu polygons, %016llx, log %zu entries", count, (unsigned long long)hash,
+                     editor_.Log().size());
+            return false;
+        }
         case kIdDelete:  DeleteSelection(); return true;
         case kIdAlwaysPresent: ClearSelectionRaceGroup(); return true;
         case kIdCopies:  SelectCopies(); return true;
@@ -845,18 +889,21 @@ bool CollisionTools::UndoLatest() {
     WatchHistory();
     if (history_.empty()) return false;
 
-    const StepKind kind = history_.back().kind;
+    const Step step = history_.back();
     history_.pop_back();
-    if (kind == StepKind::Collision) {
+    if (step.kind == StepKind::Collision) {
         const std::wstring label = editor_.UndoLabel();
         if (!editor_.Undo()) { Status(L"That collision edit is too old to undo."); return true; }
         ++seenUndone_;
+        redo_.push_back(step);
         Renderer().SetCollisionSelectionList({});
         RefreshAfterEdit();
         Status(L"Undone: " + label);
     } else if (!placementUndo_.empty()) {
         PlacementState state = std::move(placementUndo_.back());
         placementUndo_.pop_back();
+        placementRedo_.push_back(CapturePlacements());
+        redo_.push_back(step);
         RestorePlacements(state);
         settled_ = std::move(state);
         settledSignature_ = PlacementSignature();
@@ -864,6 +911,45 @@ bool CollisionTools::UndoLatest() {
     }
     if (host_.menuChecks) host_.menuChecks();
     return true;
+}
+
+bool CollisionTools::RedoLatest() {
+    WatchHistory();
+    if (redo_.empty()) return false;
+    const Step step = redo_.back();
+    redo_.pop_back();
+    if (step.kind == StepKind::Collision) {
+        const std::wstring label = editor_.RedoLabel();
+        if (!editor_.Redo()) { Status(L"That collision edit can no longer be redone."); return true; }
+        // The editor counts neither: the step comes back under its own stamp.
+        history_.push_back(step);
+        Renderer().SetCollisionSelectionList({});
+        RefreshAfterEdit();
+        Status(L"Redone: " + label);
+    } else if (!placementRedo_.empty()) {
+        PlacementState state = std::move(placementRedo_.back());
+        placementRedo_.pop_back();
+        placementUndo_.push_back(CapturePlacements());
+        history_.push_back(step);
+        RestorePlacements(state);
+        settled_ = std::move(state);
+        settledSignature_ = PlacementSignature();
+        Status(L"Redone: the last change to the objects");
+    }
+    if (host_.menuChecks) host_.menuChecks();
+    return true;
+}
+
+void CollisionTools::ClearRedo() {
+    redo_.clear();
+    placementRedo_.clear();
+    editor_.ClearRedo();
+}
+
+void CollisionTools::Redo() {
+    if (moving_) EndMove(false);
+    WatchHistory();
+    if (!undo::RedoLatest()) Status(L"Nothing to redo.");
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +1011,7 @@ size_t CollisionTools::PlacementSignature() const {
 void CollisionTools::ResetHistory() {
     history_.clear();
     placementUndo_.clear();
+    ClearRedo();
     settled_ = CapturePlacements();
     settledSignature_ = PlacementSignature();
     seenRecorded_ = editor_.StepsRecorded();
@@ -1505,7 +1592,12 @@ bool CollisionTools::KeyDown(WPARAM key, bool repeat) {
         }
     }
     // Ctrl+Z reaches here only when the accelerator did not take it.
-    if (key == 'Z' && ::GetKeyState(VK_CONTROL) < 0) { Undo(); return true; }
+    if (key == 'Z' && ::GetKeyState(VK_CONTROL) < 0) {
+        if (::GetKeyState(VK_SHIFT) < 0) Redo();
+        else Undo();
+        return true;
+    }
+    if (key == 'Y' && ::GetKeyState(VK_CONTROL) < 0) { Redo(); return true; }
     if (!repeat && key == 'G' && ::GetKeyState(VK_CONTROL) >= 0 && Renderer().CollisionVisible() &&
         !Renderer().CollisionSelection().empty())
         return BeginMove();

@@ -81,6 +81,9 @@ public:
     // ---- UndoParticipant
     u64 LatestUndoStamp() const override { return undo_.empty() ? 0 : undo_.back().stamp; }
     bool UndoLatest() override;
+    u64 LatestRedoStamp() const override { return redo_.empty() ? 0 : redo_.back().stamp; }
+    bool RedoLatest() override;
+    void ClearRedo() override { redo_.clear(); }
 
     struct Image {
         std::wstring file;          // relative to <game>\models, or a full path
@@ -127,6 +130,9 @@ private:
         int selected = -1;
     };
     std::vector<UndoStep> undo_;
+    std::vector<UndoStep> redo_;    // the list as it was when each step was undone
+    // Puts the newest step of `from` in force, leaving the list as it was on `to`.
+    void Swap(std::vector<UndoStep>& from, std::vector<UndoStep>& to);
     bool dragging_ = false;         // the gizmo or G/R has the selected sheet
     Image dragStart_;
 };

@@ -182,7 +182,16 @@ public:
     bool CanUndo() const { return !undo_.empty(); }
     std::wstring UndoLabel() const { return undo_.empty() ? std::wstring() : undo_.back().label; }
     bool Undo();
-    void ClearHistory() { FinishOpenStep(); undo_.clear(); }
+    // Puts back the step Undo took back last: the packs it touched as they
+    // stood when it was undone. Its log entry is made again, as for a new
+    // step. Neither counter changes: the caller keeps the step's place in its
+    // own order. A new step does not clear these (the caller decides, see
+    // ui/UndoRegistry.h); a cancelled move, which is no step, leaves them.
+    bool CanRedo() const { return !redo_.empty(); }
+    std::wstring RedoLabel() const { return redo_.empty() ? std::wstring() : redo_.back().label; }
+    bool Redo();
+    void ClearRedo() { redo_.clear(); }
+    void ClearHistory() { FinishOpenStep(); undo_.clear(); redo_.clear(); }
 
     // The loaded sections whose collision changed since the last call, so the
     // caller can redraw them.
@@ -203,6 +212,8 @@ private:
         bool logged = true;
     };
     void FinishOpenStep();
+    // Puts the step's packs into the world and returns them as they were.
+    Step SwapPacks(Step& step);
     std::vector<LogEntry> log_;
     bool openStep_ = false;     // undo_.back() still changing, not in the log yet
     bool logging_ = true;
@@ -214,6 +225,7 @@ private:
 
     nfs::World* world_ = nullptr;
     std::vector<Step> undo_;
+    std::vector<Step> redo_;    // steps undone, the last undone at the back
     u64 recorded_ = 0, undone_ = 0;
     std::vector<std::pair<u32, u32>> touched_;
     void Touch(u32 section, u32 pack) {
