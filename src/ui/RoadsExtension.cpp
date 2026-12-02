@@ -9519,8 +9519,11 @@ void RoadsExtension::DrawOverlay(IDirect3DDevice9* device, const Camera& camera,
     for (const roads::Node& node : network_.Nodes()) {
         const size_t count = network_.SegmentsAt(node.id).size();
         const bool chosen = (int)node.id == selected;
-        const D3DCOLOR c = chosen ? 0xFFFFFFFF : count >= 3 ? 0xFFFF8020 : count == 2 ? 0xFF40C0FF : 0xFFFFE040;
-        const float size = NodeSize(node);
+        // Unselected markers are translucent so the road shows through them; the selected one stays opaque to be told apart.
+        const D3DCOLOR c = chosen ? 0xFFFFFFFF : count >= 3 ? 0x70FF8020 : count == 2 ? 0x7040C0FF : 0x70FFE040;
+        const D3DCOLOR edge = chosen ? 0xFF000000 : 0x50000000;
+        // Drawn at half the pick size: the click box (NodeSize) stays comfortable to hit while the marker stays out of the way.
+        const float size = NodeSize(node) * 0.5f;
         const Vec3 p = node.position;
         const Vec3 top = p + Vec3{ 0, 0, size * 1.6f };
         const Vec3 base[4] = { p + Vec3{ size, 0, 0.2f }, p + Vec3{ 0, size, 0.2f }, p + Vec3{ -size, 0, 0.2f },
@@ -9531,8 +9534,8 @@ void RoadsExtension::DrawOverlay(IDirect3DDevice9* device, const Camera& camera,
             solid.push_back({ a.x, a.y, a.z, c });
             solid.push_back({ b.x, b.y, b.z, c });
             solid.push_back({ top.x, top.y, top.z, c });
-            line(a, b, 0xFF000000);
-            line(a, top, 0xFF000000);
+            line(a, b, edge);
+            line(a, top, edge);
         }
         if (chosen) {
             // The direction roads run through it.
