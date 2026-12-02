@@ -1927,6 +1927,7 @@ void MainWindow::SaveCameraPosition() {
 }
 
 void MainWindow::RestoreCameraPosition() {
+    if (std::getenv("FRS_VIEW_START")) return;   // the scripted view stays (LoadAllSections)
     HKEY key = nullptr;
     if (::RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) != ERROR_SUCCESS)
         return;
@@ -3671,6 +3672,17 @@ void MainWindow::LoadAllSections() {
     catalog_.SetWorld(world_.get());
     QueueThumbnailWarmUp();
     viewport_.FrameBounds(world_->TrackBounds());
+    // FRS_VIEW_START="x y z": open framed on a few metres around that point with the collision shown.
+    if (const char* at = std::getenv("FRS_VIEW_START")) {
+        float x = 0, y = 0, z = 0;
+        if (std::sscanf(at, "%f %f %f", &x, &y, &z) == 3) {
+            Aabb around;
+            around.Add({ x - 8.0f, y - 8.0f, z - 1.0f });
+            around.Add({ x + 8.0f, y + 8.0f, z + 5.0f });
+            viewport_.FrameBounds(around);
+            viewport_.GetRenderer().SetCollisionVisible(true);
+        }
+    }
     edits_.Refresh(world_.get(), modelsFolder_);
 
     if (std::getenv("FRS_EDITS_SELFTEST")) SelfTestSectionEdits(*world_);
