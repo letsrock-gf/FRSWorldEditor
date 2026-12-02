@@ -112,7 +112,17 @@ struct CollisionPack {
     // The heights a barrier gets on its own, without its neighbours.
     void BarrierEndsAlone(const CollisionPolygon& barrier, float& za, float& zb) const { BarrierEnds(barrier, za, zb); }
 
+    // While one lives, a barrier's heights are found through an index of the pack's ground instead of a walk
+    // over all of it (a save spent two thirds of its time there, 02/12). The polygons must not change meanwhile.
+    struct GroundIndex {
+        const CollisionPack& pack;
+        explicit GroundIndex(const CollisionPack& p) : pack(p) { pack.BuildGroundCells(); }
+        ~GroundIndex() { pack.groundCells_.clear(); }
+    };
+
 private:
+    void BuildGroundCells() const;
+    void ResolveWithCells(bool& withoutIndex) const;
     void BarrierEnds(const CollisionPolygon& barrier, float& za, float& zb) const;
     mutable std::vector<std::pair<float, float>> barrierZ_;   // per polygon, for barriers
     mutable const CollisionPolygon* barrierFor_ = nullptr;
@@ -208,7 +218,10 @@ bool CutUnderRaised(const CollisionPolygon& ground, const std::vector<const Coll
 // (chunk 0x3B802, `raw` with its filler) that its box touches, making cells
 // that are missing. False when nothing changed or the layout is not the shipped
 // one; `out` is then left alone.
-bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out);
+// `roads`: segments of the road graph (key = segment index) for list 3 of the
+// cells their boxes touch, where the game looks for the roads about a place.
+bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out,
+                        const std::vector<GridEntry>* roads = nullptr);
 // Rows of 96 m the last AddToCollisionGrid added west of the shipped grid (0:
 // none), and the same told to the region file's grid header. False when the
 // header is not the shipped one.

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 
 // Adding scenery to an NFS World section.
 //
@@ -144,16 +145,38 @@ bool FindProps(const u8* data, size_t size, u64 streamOffset, nfs::Chunk& out) {
     return false;
 }
 
+// Every shipped placement of a model, in the order of the sections and of their records. Looked up for each
+// model a save places; walking all the sections' records each time was a third of a save (02/12). Made at
+// the first question after ResetShippedPlacements, which each save calls: the records do not move during one.
+using ShippedPlacement = std::pair<const nfs::LoadedSection*, const nfs::SceneryInstance*>;
+std::unordered_map<u32, std::vector<ShippedPlacement>> g_shippedPlacements;
+bool g_shippedPlacementsBuilt = false;
+
+const std::vector<ShippedPlacement>& ShippedPlacementsOf(const nfs::World& world, u32 modelHash) {
+    if (!g_shippedPlacementsBuilt) {
+        g_shippedPlacementsBuilt = true;
+        for (const auto& loaded : world.Loaded()) {
+            if (!loaded->info) continue;
+            for (const nfs::SceneryInstance& instance : loaded->scenery.instances)
+                g_shippedPlacements[loaded->scenery.ModelHash(instance)].push_back({ loaded.get(), &instance });
+        }
+    }
+    static const std::vector<ShippedPlacement> none;
+    const auto found = g_shippedPlacements.find(modelHash);
+    return found == g_shippedPlacements.end() ? none : found->second;
+}
+
 // The prop a shipped placement of `modelHash` has, and its 0x34108 flags: the
 // physics a copy of it gets. False when no shipped placement of it is one.
 bool ShippedProp(const nfs::World& world, u32 modelHash, const PropIds& ids, std::vector<u8>& prop, u16& flags) {
-    for (const auto& loaded : world.Loaded()) {
-        if (!loaded->info) continue;
-        for (const nfs::SceneryInstance& instance : loaded->scenery.instances) {
-            if (loaded->scenery.ModelHash(instance) != modelHash) continue;
+    const nfs::LoadedSection* noProps = nullptr;   // a section with no props chunk: its other placements are skipped
+    {
+        for (const auto& [loaded, at] : ShippedPlacementsOf(world, modelHash)) {
+            if (loaded == noProps) continue;
+            const nfs::SceneryInstance& instance = *at;
             const ByteSpan bytes = world.SectionBytes(*loaded->info);
             nfs::Chunk props;
-            if (!FindProps(bytes.data, bytes.size, loaded->info->streamOffset, props)) break;
+            if (!FindProps(bytes.data, bytes.size, loaded->info->streamOffset, props)) { noProps = loaded; continue; }
             // The record's id, from its container's 0x34106 rows.
             u32 id = UINT32_MAX;
             nfs::ChunkReader reader(bytes, loaded->info->streamOffset);
@@ -302,10 +325,9 @@ struct Template {
 };
 
 bool ShippedTemplate(const nfs::World& world, u32 modelHash, Template& out) {
-    for (const auto& loaded : world.Loaded()) {
-        if (!loaded->info) continue;
-        for (const nfs::SceneryInstance& instance : loaded->scenery.instances) {
-            if (loaded->scenery.ModelHash(instance) != modelHash) continue;
+    {
+        for (const auto& [loaded, at] : ShippedPlacementsOf(world, modelHash)) {
+            const nfs::SceneryInstance& instance = *at;
 
             const ByteSpan bytes = world.SectionBytes(*loaded->info);
             nfs::ChunkReader reader(bytes, loaded->info->streamOffset);
@@ -789,6 +811,11 @@ bool AppendToContainer(const nfs::World& world, const nfs::LoadedSection& loaded
 }
 
 } // namespace
+
+void ResetShippedPlacements() {
+    g_shippedPlacements.clear();
+    g_shippedPlacementsBuilt = false;
+}
 
 void SetPropPose(u8* prop, const Mat4& m) {
     // Rotation in game axes (columns = the matrix rows, scale taken out), then

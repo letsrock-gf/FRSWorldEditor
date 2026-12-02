@@ -61,6 +61,9 @@ struct PropIds {
 // (with an id in `ids`) for a model the game makes physical. The bytes grow,
 // by a multiple of 128. `added` counts what went in. False, with why in
 // `error` and `bytes` in an unknown state, when one could not be added.
+// Forgets the index of shipped placements by model AppendPlacements keeps: called when a save starts.
+void ResetShippedPlacements();
+
 bool AppendPlacements(const nfs::World& world, const nfs::LoadedSection& loaded, std::vector<u8>& bytes,
                       size_t& added, PropIds& ids, std::wstring& error);
 

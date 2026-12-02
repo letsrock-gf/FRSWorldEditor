@@ -507,6 +507,22 @@ bool ImageSize(const std::wstring& path, u32& width, u32& height) {
         height = (u32)header[14] | ((u32)header[15] << 8);
         return width && height;
     }
+    // Any other picture: its frame says its size without being decoded (the replaced textures kept as PNG
+    // were decoded whole for it at every opening, 02/12). What that cannot read is loaded as before.
+    {
+        IWICImagingFactory* factory = nullptr;
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)))
+            frame->GetSize(&w, &h);
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        if (factory) factory->Release();
+        if (w && h) { width = w; height = h; return true; }
+    }
     return LoadImage(path, width, height, pixels) && width && height;
 }
 

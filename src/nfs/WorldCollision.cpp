@@ -522,6 +522,7 @@ bool RewriteWorldCollision(ByteSpan whole, const CollisionPack& pack, const std:
                            std::vector<GridEntry>* grown, u32* nextArticleId) {
     if (placed) placed->assign(added.size() + spill.size(), 0);
     if (grown) grown->clear();
+    const CollisionPack::GroundIndex groundIndex(pack);   // for the heights of the barriers written below
     size_t degenerate = 0;   // added triangles with no area, left out (see writeInto)
     struct Report { const size_t& n; u32 pack; ~Report() { if (n) LOG_INFO("collision section %u: %zu added triangles with no area left out", pack, n); } };
     const u8* payload = whole.data;
@@ -1309,13 +1310,15 @@ bool GrowCollisionGridWest(std::vector<u8>& region, int rows) {
     return true;
 }
 
-bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out) {
+bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std::vector<u8>& out,
+                        const std::vector<GridEntry>* roads) {
     // Collision west of the shipped grid (lower game x = collision z): whole
     // rows are added before row 0, so the origin moves and every shipped cell's
     // index grows by rows * columns. The region file's header follows at Save
     // (GrowCollisionGridWest, gridRowsWest).
     float west = kGridOriginZ;
     for (const GridEntry& entry : entries) west = std::min(west, entry.z0);
+    if (roads) for (const GridEntry& entry : *roads) west = std::min(west, entry.z0);
     // +2: the rectangle section 25000 owns starts at row 2 (0x6d8d20 drops a cell
     // before it), so the westmost box stays in owned rows.
     const int rowsWest = west < kGridOriginZ ? (int)std::ceil((kGridOriginZ - west) / kGridCell) + 2 : 0;
@@ -1395,6 +1398,36 @@ bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std
                     offset = (u16)(offset + 4);
                     std::memcpy(bytes.data() + 12 + 2 * k, &offset, 2);
                 }
+                changed = true;
+            }
+    }
+    // Road segments: list 3, the last of a cell, one u32 an entry.
+    if (roads) for (const GridEntry& entry : *roads) {
+        int x0, x1, z0, z1;
+        span(entry.x0, entry.x1, kOriginX, kColumns, x0, x1);
+        span(entry.z0, entry.z1, kOriginZ, kRowsZ, z0, z1);
+        for (int z = z0; z <= z1; ++z)
+            for (int x = x0; x <= x1; ++x) {
+                const u16 index = (u16)(z * kColumns + x);
+                if (byIndex[index] < 0) {
+                    std::vector<u8> fresh(0x14, 0);
+                    std::memcpy(fresh.data() + 4, &index, 2);
+                    std::memcpy(fresh.data() + 6, &section, 2);
+                    byIndex[index] = (int)cells.size();
+                    cells.push_back({ std::move(fresh) });
+                }
+                std::vector<u8>& bytes = cells[(size_t)byIndex[index]].bytes;
+                const u8 listed = bytes[11];
+                bool present = false;
+                for (u8 k = 0; k < listed && !present; ++k) {
+                    u32 key;
+                    std::memcpy(&key, bytes.data() + bytes.size() - 4 * (size_t)(listed - k), 4);
+                    present = key == entry.key;
+                }
+                if (present || listed == 0xFF) continue;   // a full list: the cells around still name it
+                const u8* key = reinterpret_cast<const u8*>(&entry.key);
+                bytes.insert(bytes.end(), key, key + 4);
+                bytes[11] = (u8)(listed + 1);
                 changed = true;
             }
     }

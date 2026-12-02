@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <string>
+#include <vector>
 
 // A read-only memory mapping of a file on disk.
 //
@@ -30,6 +31,10 @@ public:
     // Reserve claims the range, Load fills one file's part of it.
     bool Reserve(u64 size);
     bool Load(u64 offset, const std::wstring& path, u64 size);
+    // Loads many parts at once, on several threads: the Load of each that follows only takes note. Opening
+    // a file costs milliseconds whatever its size (the antivirus looks at each), and a map has thousands.
+    struct Part { u64 offset; std::wstring path; u64 size; };
+    void Preload(const std::vector<Part>& parts);
 
     bool IsOpen() const { return base_ != nullptr; }
 

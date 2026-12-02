@@ -1,0 +1,546 @@
+#include "nfs/WorldRoadGraph.h"
+
+#include "core/Log.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+
+namespace nfs {
+
+std::vector<GraphRoad>& WorldGraphRoads() {
+    static std::vector<GraphRoad> roads;
+    return roads;
+}
+
+namespace {
+
+template <class T>
+T Get(const std::vector<u8>& bytes, size_t at) { T value; std::memcpy(&value, bytes.data() + at, sizeof(T)); return value; }
+template <class T>
+void Put(std::vector<u8>& bytes, size_t at, T value) { std::memcpy(bytes.data() + at, &value, sizeof(T)); }
+
+constexpr size_t kNode = 32, kSegment = 24, kRoad = 8, kProfile = 64, kLaneMap = 32;
+constexpr float kLengthUnit = 65535.0f / 1000.0f;   // segment +04 (0xC86BA0)
+constexpr float kHandleUnit = 65535.0f / 500.0f;    // segment +0E, +10 (0xCC5F7C)
+constexpr float kLaneUnit   = 8191.0f / 100.0f;     // profile widths and offsets (0xCCD454)
+constexpr float kReach      = 30.0f;                // a loose end this near one of the game's roads joins it
+constexpr float kNodeSnap   = 8.0f;                 // ...at the game's node when one is this near along the road
+constexpr float kMaxLeg     = 200.0f;               // shipped segments reach 260 m; the field holds 1000
+constexpr size_t kMaxPerNode = 7;                   // the node record's seven slots
+constexpr size_t kMaxIndex  = 32767;                // indices are read as signed shorts
+
+// A segment's curve from its node A to its node B, in collision axes.
+struct Bezier { Vec3 a, ca, cb, b; };
+
+Vec3 At(const Bezier& c, float t) {
+    const float u = 1.0f - t;
+    return c.a * (u * u * u) + c.ca * (3.0f * u * u * t) + c.cb * (3.0f * u * t * t) + c.b * (t * t * t);
+}
+
+float ArcLength(const Bezier& c) {
+    float length = 0.0f;
+    Vec3 previous = c.a;
+    for (int i = 1; i <= 32; ++i) { const Vec3 p = At(c, i / 32.0f); length += Length(p - previous); previous = p; }
+    return length;
+}
+
+void Split(const Bezier& c, float t, Bezier& first, Bezier& second) {
+    const auto mix = [t](const Vec3& p, const Vec3& q) { return p + (q - p) * t; };
+    const Vec3 ab = mix(c.a, c.ca), bc = mix(c.ca, c.cb), cd = mix(c.cb, c.b);
+    const Vec3 abc = mix(ab, bc), bcd = mix(bc, cd), middle = mix(abc, bcd);
+    first = { c.a, ab, abc, middle };
+    second = { middle, bcd, cd, c.b };
+}
+
+// Game axes (x, y on the ground, z up) to the collision's (x = -game y, up, z = game x).
+Vec3 ToCollision(const Vec3& g) { return { -g.y, g.z, g.x }; }
+
+struct Tables {
+    std::vector<u8> laneMaps, nodes, profiles, roads, segments;
+    std::vector<bool> ours;   // by segment: made here for a road of the editor's
+
+    size_t Nodes() const { return nodes.size() / kNode; }
+    size_t Segments() const { return segments.size() / kSegment; }
+    size_t Roads() const { return roads.size() / kRoad; }
+
+    // ---- nodes
+    Vec3 Position(u16 n) const { return { Get<float>(nodes, n * kNode), Get<float>(nodes, n * kNode + 4), Get<float>(nodes, n * kNode + 8) }; }
+    i16  Profile(u16 n) const { return Get<i16>(nodes, n * kNode + 0x0E); }
+    size_t Degree(u16 n) const { return nodes[n * kNode + 0x10]; }
+    u16  SegmentAt(u16 n, size_t k) const { return Get<u16>(nodes, n * kNode + 0x12 + 2 * k); }
+    u16 AddNode(const Vec3& position, i16 profile) {
+        const u16 index = (u16)Nodes();
+        nodes.resize(nodes.size() + kNode, 0xAA);
+        const size_t at = index * kNode;
+        const float xyz[3] = { position.x, position.y, position.z };
+        std::memcpy(nodes.data() + at, xyz, sizeof(xyz));
+        Put<u16>(nodes, at + 0x0C, index);
+        Put<i16>(nodes, at + 0x0E, profile);
+        nodes[at + 0x10] = 0;
+        return index;
+    }
+    bool Attach(u16 n, u16 segment) {
+        const size_t count = Degree(n);
+        if (count >= kMaxPerNode) return false;
+        Put<u16>(nodes, n * kNode + 0x12 + 2 * count, segment);
+        nodes[n * kNode + 0x10] = (u8)(count + 1);
+        return true;
+    }
+    void Replace(u16 n, u16 old, u16 now) {
+        for (size_t k = 0; k < Degree(n); ++k)
+            if (SegmentAt(n, k) == old) Put<u16>(nodes, n * kNode + 0x12 + 2 * k, now);
+    }
+
+    // ---- segments
+    u16 A(u16 s) const { return Get<u16>(segments, s * kSegment); }
+    u16 B(u16 s) const { return Get<u16>(segments, s * kSegment + 2); }
+    i16 Road(u16 s) const { return Get<i16>(segments, s * kSegment + 6); }
+    u16 LaneMap(u16 s) const { return Get<u16>(segments, s * kSegment + 0x0A); }
+    u16 Flags(u16 s) const { return Get<u16>(segments, s * kSegment + 0x0C); }
+    u16 Other(u16 s, u16 n) const { return A(s) == n ? B(s) : A(s); }
+    void SetRoad(u16 s, i16 road) { Put<i16>(segments, s * kSegment + 6, road); }
+    void SetFlags(u16 s, u16 flags) { Put<u16>(segments, s * kSegment + 0x0C, flags); }
+
+    Bezier Curve(u16 s) const {
+        const size_t at = s * kSegment;
+        Bezier c;
+        c.a = Position(A(s));
+        c.b = Position(B(s));
+        if (!(Flags(s) & 0x0100)) {           // straight: handles a third of the way (0x7E71C0)
+            c.ca = c.a + (c.b - c.a) * (1.0f / 3.0f);
+            c.cb = c.a + (c.b - c.a) * (2.0f / 3.0f);
+            return c;
+        }
+        const float atB = Get<u16>(segments, at + 0x0E) / kHandleUnit / 127.0f;
+        const float atA = Get<u16>(segments, at + 0x10) / kHandleUnit / 127.0f;
+        const auto dir = [&](size_t o) { return Vec3{ (float)(i8)segments[at + o], (float)(i8)segments[at + o + 1], (float)(i8)segments[at + o + 2] }; };
+        c.cb = c.b + dir(0x12) * atB;
+        c.ca = c.a + dir(0x15) * atA;
+        return c;
+    }
+    // Length, handles and directions of `s` from its curve; always written as a curved segment.
+    void SetCurve(u16 s, const Bezier& c) {
+        const size_t at = s * kSegment;
+        Put<u16>(segments, at + 4, (u16)std::clamp(std::lround(ArcLength(c) * kLengthUnit), 1l, 65535l));
+        const Vec3 chord = Normalize(c.b - c.a);
+        const auto handle = [&](const Vec3& from, const Vec3& to, const Vec3& fallback, size_t lengthAt, size_t dirAt) {
+            const float length = Length(to - from);
+            const Vec3 d = length > 0.01f ? (to - from) * (1.0f / length) : fallback;
+            Put<u16>(segments, at + lengthAt, (u16)std::clamp(std::lround(length * kHandleUnit), 0l, 65535l));
+            segments[at + dirAt]     = (u8)(i8)std::lround(d.x * 126.0f);
+            segments[at + dirAt + 1] = (u8)(i8)std::lround(d.y * 126.0f);
+            segments[at + dirAt + 2] = (u8)(i8)std::lround(d.z * 126.0f);
+        };
+        handle(c.b, c.cb, chord * -1.0f, 0x0E, 0x12);
+        handle(c.a, c.ca, chord, 0x10, 0x15);
+        SetFlags(s, Flags(s) | 0x0100);
+    }
+    u16 AddSegment(u16 a, u16 b, const Bezier& c, i16 road, u16 laneMap, u16 flags, bool own) {
+        const u16 index = (u16)Segments();
+        segments.resize(segments.size() + kSegment, 0);
+        const size_t at = index * kSegment;
+        Put<u16>(segments, at, a);
+        Put<u16>(segments, at + 2, b);
+        Put<i16>(segments, at + 6, road);
+        Put<u16>(segments, at + 8, index);
+        Put<u16>(segments, at + 0x0A, laneMap);
+        Put<u16>(segments, at + 0x0C, flags);
+        SetCurve(index, c);
+        ours.push_back(own);
+        return index;
+    }
+
+    // ---- roads
+    i16 AddRoad(const u8* like, int drivable) {
+        const i16 index = (i16)Roads();
+        roads.resize(roads.size() + kRoad, 0);
+        const size_t at = (size_t)index * kRoad;
+        if (like) {
+            std::memcpy(roads.data() + at, like, kRoad);
+        } else {
+            Put<u16>(roads, at, 0x0100);       // cost factor 1.0 (0x6A9160)
+            roads[at + 4] = 0xFF;              // run-time gate, set at load anyway
+            // +05: its meaning was not read; the shipped roads' commonest value for as many driving lanes.
+            static const u8 kByLanes[] = { 101, 101, 135, 169, 203, 237, 255 };
+            roads[at + 5] = kByLanes[std::clamp(drivable, 0, 6)];
+        }
+        return index;
+    }
+    void MeasureRoad(i16 road) {
+        unsigned long total = 0;
+        for (size_t s = 0; s < Segments(); ++s)
+            if (Road((u16)s) == road) total += Get<u16>(segments, s * kSegment + 4);
+        Put<u16>(roads, (size_t)road * kRoad + 2, (u16)std::min(65535ul, (total + 2) / 4));
+    }
+
+    // ---- profiles and lane maps
+    void Lanes(i16 profile, bool flipped, int& count, int& first) const {
+        count = 2; first = 1;
+        if (profile < 0 || (size_t)profile >= profiles.size() / kProfile) return;
+        count = profiles[(size_t)profile * kProfile];
+        first = profiles[(size_t)profile * kProfile + 1];
+        if (flipped) first = count - first;
+    }
+    template <size_t N>
+    static u16 FindOrAdd(std::vector<u8>& table, const u8 (&record)[N]) {
+        for (size_t at = 0; at + N <= table.size(); at += N)
+            if (!std::memcmp(table.data() + at, record, N)) return (u16)(at / N);
+        table.insert(table.end(), record, record + N);
+        return (u16)(table.size() / N - 1);
+    }
+    // The profile of a leg, lanes from left to right of its direction. The first `first` lanes are the ones
+    // driven against it; their offsets are stored with the sign turned (0x899BB0). Laid out as the shipped
+    // ones are: a shoulder (type 3) at each edge, driving lanes (1), a median (4) in the middle.
+    u16 ProfileOf(const GraphLeg& leg) {
+        struct Lane { int type; float width, offset; };
+        std::vector<Lane> lanes;
+        const float w = leg.laneWidth, shoulder = std::clamp(leg.shoulder, 1.0f, 4.0f);
+        const int b = leg.backward, f = leg.forward;
+        // One way: the lanes sit about the line. Two ways: the line (or the median) parts them.
+        const float left = b ? leg.median * 0.5f + b * w : f * w * 0.5f;
+        const float start = b ? leg.median * 0.5f : -f * w * 0.5f;
+        lanes.push_back({ 3, shoulder, -(left + shoulder * 0.5f) });
+        for (int k = b - 1; k >= 0; --k) lanes.push_back({ 1, w, -(leg.median * 0.5f + (k + 0.5f) * w) });
+        const int first = b ? b + 1 : 0;
+        if (b && leg.median > 0.1f) lanes.push_back({ 4, leg.median, 0.0f });
+        for (int k = 0; k < f; ++k) lanes.push_back({ 1, w, start + (k + 0.5f) * w });
+        lanes.push_back({ 3, shoulder, start + f * w + shoulder * 0.5f });
+        if (lanes.size() > 15) lanes.resize(15);
+        u8 record[kProfile];
+        for (size_t at = 4; at < kProfile; at += 4) { const u32 fill = 0xFEBFFAFF; std::memcpy(record + at, &fill, 4); }
+        record[0] = (u8)lanes.size();
+        record[1] = (u8)first;
+        record[2] = record[3] = 0xAA;
+        for (size_t k = 0; k < lanes.size(); ++k) {
+            const long width = std::clamp(std::lround(lanes[k].width * kLaneUnit), 1l, 0x3FFFl);
+            const long offset = std::clamp(std::lround(((int)k < first ? -lanes[k].offset : lanes[k].offset) * kLaneUnit), -8191l, 8191l);
+            const u32 word = (u32)lanes[k].type | (u32)width << 4 | ((u32)offset & 0x3FFF) << 18;
+            std::memcpy(record + 4 + 4 * k, &word, 4);
+        }
+        return FindOrAdd(profiles, record);
+    }
+    // Which lane each lane goes on into across a segment (0x87D500), both ways. Lanes are counted from the
+    // left of the segment's direction; `first` of them are driven against it. The lanes next to the middle
+    // go on into each other, and a lane with none ahead joins the outermost of its side.
+    u16 LaneMapOf(int countA, int firstA, int countB, int firstB) {
+        const auto into = [](int i, int n1, int f1, int n2, int f2) {
+            if (i < f1) return f2 > 0 ? std::clamp(f2 - 1 - (f1 - 1 - i), 0, f2 - 1) : 0;
+            return n2 > f2 ? std::min(f2 + (i - f1), n2 - 1) : std::max(0, n2 - 1);
+        };
+        u8 record[kLaneMap] = {};
+        record[0] = (u8)countA;
+        for (int i = 0; i < countA && i < 15; ++i) record[1 + i] = (u8)into(i, countA, firstA, countB, firstB);
+        record[0x10] = (u8)countB;
+        for (int i = 0; i < countB && i < 15; ++i) record[0x11 + i] = (u8)into(i, countB, firstB, countA, firstA);
+        return FindOrAdd(laneMaps, record);
+    }
+
+    // Whether the profile of node `n` is reversed for a segment that passes it heading `travel` (from its node
+    // A to its node B): two segments that run on through a node the same way carry the same bit there, two
+    // that meet head on opposite ones (true of all 3211 shipped nodes with two segments). So the node's first
+    // segment says which way its profile faces, and a segment heading against that is reversed.
+    bool Flipped(u16 n, const Vec3& travel) const {
+        if (!Degree(n)) return false;
+        const u16 reference = SegmentAt(n, 0);
+        const bool asA = A(reference) == n;
+        const Bezier c = Curve(reference);
+        const Vec3 heading = asA ? c.ca - c.a : c.b - c.cb;
+        const bool bit = (Flags(reference) & (asA ? 0x0400 : 0x0200)) != 0;
+        return bit != (Dot(heading, travel) < 0.0f);
+    }
+
+    // A node on segment `s` at `t`: the segment keeps its start and ends there, a new one goes on to its old end.
+    u16 SplitSegment(u16 s, float t) {
+        Bezier first, second;
+        Split(Curve(s), t, first, second);
+        const u16 a = A(s), b = B(s), flags = Flags(s), laneMap = LaneMap(s);
+        const bool flipA = (flags & 0x0400) != 0;
+        const u16 middle = AddNode(first.b, Profile(a));
+        int count = 0, lanesFirst = 0;
+        Lanes(Profile(a), flipA, count, lanesFirst);
+        Put<u16>(segments, s * kSegment + 2, middle);
+        Put<u16>(segments, s * kSegment + 0x0A, LaneMapOf(count, lanesFirst, count, lanesFirst));
+        SetFlags(s, (u16)((flags & ~0x0200) | (flipA ? 0x0200 : 0)));
+        SetCurve(s, first);
+        const u16 rest = AddSegment(middle, b, second, Road(s), laneMap, flags, false);
+        Replace(b, s, rest);
+        Attach(middle, s);
+        Attach(middle, rest);
+        return middle;
+    }
+
+    // A road is one chain between nodes where roads meet (0x6DF2C0 walks it, the path search counts on it): a
+    // node with two segments about to take a third ends its road there, and the far side becomes a road of its own.
+    void SplitRoadAt(u16 n) {
+        if (Degree(n) != 2) return;
+        const u16 keep = SegmentAt(n, 0);
+        u16 at = SegmentAt(n, 1);
+        const i16 road = Road(keep);
+        if (road < 0 || Road(at) != road) return;
+        const i16 fresh = AddRoad(roads.data() + (size_t)road * kRoad, 0);
+        u16 node = n;
+        for (size_t guard = 0; guard < Segments(); ++guard) {
+            SetRoad(at, fresh);
+            node = Other(at, node);
+            if (Degree(node) != 2) break;
+            const u16 next = SegmentAt(node, 0) == at ? SegmentAt(node, 1) : SegmentAt(node, 0);
+            if (Road(next) != road) break;
+            at = next;
+        }
+        MeasureRoad(road);
+        MeasureRoad(fresh);
+    }
+};
+
+// One chunk row: {tag, kind | size << 8, count, offset from the row}.
+struct Row { size_t at = 0, data = 0, size = 0; u32 count = 0; };
+
+bool FindChunk(const std::vector<u8>& region, size_t& at, size_t& size) {
+    for (size_t pos = 0; pos + 8 <= region.size();) {
+        const size_t length = Get<u32>(region, pos + 4);
+        if (pos + 8 + length > region.size()) return false;
+        if (Get<u32>(region, pos) == 0x0003B800) { at = pos + 8; size = length; return true; }
+        pos += 8 + length;
+    }
+    return false;
+}
+
+constexpr u32 kTags[6] = { 0x524E6864, 0x524E6C6D, 0x524E6E64, 0x524E7066, 0x524E7264, 0x524E7367 };   // RNhd lm nd pf rd sg
+
+GridEntry CellsOf(u16 segment, const Bezier& c) {
+    // More cells than the shipped lists name (they follow no box exactly): a segment listed once too often
+    // is only looked at once too often.
+    constexpr float kPad = 12.0f;
+    GridEntry entry{ segment, 1e30f, -1e30f, 1e30f, -1e30f };
+    for (int i = 0; i <= 8; ++i) {
+        const Vec3 p = At(c, i / 8.0f);
+        entry.x0 = std::min(entry.x0, p.x - kPad); entry.x1 = std::max(entry.x1, p.x + kPad);
+        entry.z0 = std::min(entry.z0, p.z - kPad); entry.z1 = std::max(entry.z1, p.z + kPad);
+    }
+    return entry;
+}
+
+} // namespace
+
+bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& roads, RoadGraph& out,
+                    std::wstring& error) {
+    size_t chunkAt = 0, chunkSize = 0;
+    if (!FindChunk(region, chunkAt, chunkSize)) { error = L"the region file has no road graph (chunk 0x3B800)"; return false; }
+    const size_t start = (chunkAt + 15) & ~(size_t)15;
+    const std::vector<u8> shipped(region.begin() + (std::ptrdiff_t)start, region.begin() + (std::ptrdiff_t)(chunkAt + chunkSize));
+    Row rows[6];
+    for (size_t at = 0; at + 16 <= shipped.size() && Get<u32>(shipped, at) != 0xAAAAAAAA; at += 16)
+        for (int k = 0; k < 6; ++k)
+            if (Get<u32>(shipped, at) == kTags[k] && (shipped[at + 4] & 0xFF) == 2)
+                rows[k] = { at, at + Get<u32>(shipped, at + 12), Get<u32>(shipped, at + 4) >> 8, Get<u32>(shipped, at + 8) };
+    const size_t strides[6] = { 14, kLaneMap, kNode, kProfile, kRoad, kSegment };
+    for (int k = 0; k < 6; ++k) {
+        // Laid out as shipped: the six tables one after the other, each 16-aligned, RNsg last.
+        const bool ordered = k == 0 || rows[k].data == ((rows[k - 1].data + rows[k - 1].size + 15) & ~(size_t)15);
+        if (!rows[k].at || rows[k].size != rows[k].count * strides[k] || rows[k].data + rows[k].size > shipped.size() || !ordered) {
+            error = L"the road graph is laid out in a way the editor does not write";
+            return false;
+        }
+    }
+    const auto take = [&](int k) { return std::vector<u8>(shipped.begin() + (std::ptrdiff_t)rows[k].data, shipped.begin() + (std::ptrdiff_t)(rows[k].data + rows[k].size)); };
+    Tables t;
+    t.laneMaps = take(1); t.nodes = take(2); t.profiles = take(3); t.roads = take(4); t.segments = take(5);
+    t.ours.assign(t.Segments(), false);
+    const size_t shippedSegments = t.Segments(), shippedNodes = t.Nodes(), shippedRoads = t.Roads();
+
+    // ---- the roads as pieces no longer than a segment may be, in collision axes
+    struct Piece { Bezier curve; GraphLeg leg; };
+    std::vector<std::vector<Piece>> chains;
+    for (const GraphRoad& road : roads) {
+        std::vector<GraphLeg> legs = road.legs;
+        if (legs.empty()) continue;
+        // Lanes against the line only: the same road drawn the other way.
+        const bool against = std::all_of(legs.begin(), legs.end(), [](const GraphLeg& l) { return l.forward == 0; });
+        if (against) {
+            std::reverse(legs.begin(), legs.end());
+            for (GraphLeg& l : legs) { std::swap(l.p0, l.p3); std::swap(l.p1, l.p2); std::swap(l.forward, l.backward); }
+        }
+        std::vector<Piece> chain;
+        for (const GraphLeg& leg : legs) {
+            if (leg.forward + leg.backward <= 0) continue;
+            std::vector<Bezier> todo{ { ToCollision(leg.p0), ToCollision(leg.p1), ToCollision(leg.p2), ToCollision(leg.p3) } };
+            while (!todo.empty()) {
+                const Bezier c = todo.back();
+                todo.pop_back();
+                if (ArcLength(c) > kMaxLeg) {
+                    Bezier first, second;
+                    Split(c, 0.5f, first, second);
+                    todo.push_back(second);     // the first half comes off the stack first
+                    todo.push_back(first);
+                } else if (ArcLength(c) > 0.5f) {
+                    chain.push_back({ c, leg });
+                }
+            }
+        }
+        if (!chain.empty()) chains.push_back(std::move(chain));
+    }
+
+    // ---- where roads end: one node for all that end at the same place
+    struct End { Vec3 position; int degree = 0; int node = -1; i16 extend = -1; };
+    std::map<std::tuple<long, long, long>, End> ends;
+    const auto endAt = [&](const Vec3& p) -> End& {
+        End& e = ends[{ std::lround(p.x * 4.0f), std::lround(p.y * 4.0f), std::lround(p.z * 4.0f) }];
+        e.position = p;
+        return e;
+    };
+    for (const auto& chain : chains) { ++endAt(chain.front().curve.a).degree; ++endAt(chain.back().curve.b).degree; }
+
+    // ---- loose ends near one of the game's roads join it
+    for (auto& [key, end] : ends) {
+        if (end.degree != 1) continue;
+        float best = kReach, bestT = 0.0f;
+        int bestSegment = -1;
+        for (size_t s = 0; s < t.Segments(); ++s) {
+            if (t.ours[s] || t.Road((u16)s) < 0) continue;
+            const Vec3 a = t.Position(t.A((u16)s)), b = t.Position(t.B((u16)s));
+            const float reach = Length(b - a) + best;      // the curve stays within its chord's length of either end
+            if (Length(end.position - a) > reach && Length(end.position - b) > reach) continue;
+            const Bezier c = t.Curve((u16)s);
+            for (int i = 0; i <= 32; ++i) {
+                const float d = Length(At(c, i / 32.0f) - end.position);
+                if (d < best) { best = d; bestT = i / 32.0f; bestSegment = (int)s; }
+            }
+        }
+        if (bestSegment < 0) continue;
+        const u16 s = (u16)bestSegment;
+        const float length = ArcLength(t.Curve(s));
+        u16 node = 0;
+        if (bestT * length < kNodeSnap) node = t.A(s);
+        else if ((1.0f - bestT) * length < kNodeSnap) node = t.B(s);
+        else if (t.Nodes() < kMaxIndex && t.Segments() < kMaxIndex) node = t.SplitSegment(s, bestT);
+        else continue;
+        if (t.Degree(node) >= kMaxPerNode) {
+            LOG_WARN("road graph: the game's node %u has no room for another road; an end 30 m from it stays loose", node);
+            continue;
+        }
+        if (t.Degree(node) == 1 && t.Road(t.SegmentAt(node, 0)) >= 0) end.extend = t.Road(t.SegmentAt(node, 0));   // a dead end: its road goes on
+        t.SplitRoadAt(node);
+        end.node = node;
+        ++out.joins;
+        if (!out.wantLines) LOG_INFO("road graph: a road's end joins the game's node %u (segment %u), %.1f m away", node, s, best);
+    }
+
+    // ---- the roads themselves
+    std::vector<i16> measured;
+    for (const auto& chain : chains) {
+        End& head = endAt(chain.front().curve.a);
+        End& tail = endAt(chain.back().curve.b);
+        if (t.Nodes() + chain.size() + 1 > kMaxIndex || t.Segments() + chain.size() > kMaxIndex) {
+            error = L"the road graph is full (32767 nodes or segments)";
+            return false;
+        }
+        const auto drivable = [](const GraphLeg& l) { return l.forward + l.backward; };
+        i16 road = head.extend >= 0 ? head.extend : tail.extend;
+        if (road < 0) road = t.AddRoad(nullptr, drivable(chain.front().leg));
+        else if (head.extend >= 0 && tail.extend >= 0 && tail.extend != head.extend)
+            // It joins two dead ends: the three are one road now.
+            for (size_t s = 0; s < t.Segments(); ++s)
+                if (t.Road((u16)s) == tail.extend) t.SetRoad((u16)s, road);
+        if (head.node < 0) head.node = t.AddNode(head.position, (i16)t.ProfileOf(chain.front().leg));
+        u16 from = (u16)head.node;
+        for (size_t i = 0; i < chain.size(); ++i) {
+            const bool last = i + 1 == chain.size();
+            if (last && tail.node < 0) tail.node = t.AddNode(tail.position, (i16)t.ProfileOf(chain[i].leg));
+            const u16 to = last ? (u16)tail.node : t.AddNode(chain[i].curve.b, (i16)t.ProfileOf(chain[i + 1].leg));
+            // An end moved onto the game's node takes its handle along.
+            Bezier c = chain[i].curve;
+            const Vec3 a = t.Position(from), b = t.Position(to);
+            c.ca += a - c.a; c.a = a;
+            c.cb += b - c.b; c.b = b;
+            const bool flipA = t.Flipped(from, c.ca - c.a), flipB = t.Flipped(to, c.b - c.cb);
+            int countA, firstA, countB, firstB;
+            t.Lanes(t.Profile(from), flipA, countA, firstA);
+            t.Lanes(t.Profile(to), flipB, countB, firstB);
+            const u16 flags = (u16)(0x0100 | (flipA ? 0x0400 : 0) | (flipB ? 0x0200 : 0) | (chain[i].leg.backward == 0 ? 0x0040 : 0));
+            const u16 s = t.AddSegment(from, to, c, road, t.LaneMapOf(countA, firstA, countB, firstB), flags, true);
+            if (!t.Attach(from, s) || !t.Attach(to, s)) {
+                error = L"more than seven roads meet at one node of the road graph";
+                return false;
+            }
+            from = to;
+        }
+        measured.push_back(road);
+        ++out.roads;
+    }
+    for (const i16 road : measured) t.MeasureRoad(road);
+    if (t.Roads() > kMaxIndex || t.profiles.size() / kProfile > kMaxIndex || t.laneMaps.size() / kLaneMap > 0xFFFF) {
+        error = L"the road graph is full (roads, lane profiles or lane maps)";
+        return false;
+    }
+
+    // ---- list 3 of the collision grid: every new segment, and both halves of the game's that were split
+    for (size_t s = 0; s < t.Segments(); ++s)
+        if (s >= shippedSegments || std::memcmp(t.segments.data() + s * kSegment, shipped.data() + rows[5].data + s * kSegment, kSegment))
+            out.cells.push_back(CellsOf((u16)s, t.Curve((u16)s)));
+
+    if (out.wantLines)
+        for (size_t s = 0; s < t.Segments(); ++s) {
+            const bool changed = s >= shippedSegments ||
+                                 std::memcmp(t.segments.data() + s * kSegment, shipped.data() + rows[5].data + s * kSegment, kSegment);
+            const GraphLine::Kind kind = t.ours[s] ? GraphLine::kOurs : changed ? GraphLine::kSplit
+                                       : (t.Flags((u16)s) & 1) ? GraphLine::kConnector : GraphLine::kGame;
+            const Bezier c = t.Curve((u16)s);
+            const auto game = [](const Vec3& p) { return Vec3{ p.z, -p.x, p.y }; };
+            const int steps = (t.Flags((u16)s) & 0x0100) ? 6 : 1;
+            for (int i = 0; i < steps; ++i)
+                out.lines.push_back({ game(At(c, (float)i / steps)), game(At(c, (float)(i + 1) / steps)), kind });
+        }
+
+    // ---- the chunk again: what came before the tables, the tables, what followed them
+    std::vector<u8> head(14);
+    std::memcpy(head.data(), shipped.data() + rows[0].data, 14);
+    Put<u16>(head, 0, (u16)(t.profiles.size() / kProfile));
+    Put<u16>(head, 2, (u16)t.Nodes());
+    Put<u16>(head, 4, (u16)t.Segments());
+    Put<u16>(head, 8, (u16)t.Roads());
+    Put<u16>(head, 12, (u16)(t.laneMaps.size() / kLaneMap));
+    const std::vector<u8>* tables[6] = { &head, &t.laneMaps, &t.nodes, &t.profiles, &t.roads, &t.segments };
+    out.payload.assign(shipped.begin(), shipped.begin() + (std::ptrdiff_t)rows[0].data);
+    for (int k = 0; k < 6; ++k) {
+        out.payload.resize((out.payload.size() + 15) & ~(size_t)15, 0xAA);
+        const size_t data = out.payload.size();
+        out.payload.insert(out.payload.end(), tables[k]->begin(), tables[k]->end());
+        Put<u32>(out.payload, rows[k].at + 4, (u32)(tables[k]->size() << 8) | 2);
+        Put<u32>(out.payload, rows[k].at + 8, (u32)(tables[k]->size() / strides[k]));
+        Put<u32>(out.payload, rows[k].at + 12, (u32)(data - rows[k].at));
+    }
+    out.payload.insert(out.payload.end(), shipped.begin() + (std::ptrdiff_t)(rows[5].data + rows[5].size), shipped.end());
+    out.payload.resize((out.payload.size() + 15) & ~(size_t)15, 0xAA);
+    out.segments = t.Segments() - shippedSegments;
+    out.nodes = t.Nodes() - shippedNodes;
+    if (!out.wantLines)
+    LOG_INFO("road graph: %zu roads of the editor's: %zu segments, %zu nodes and %zu roads added to the game's "
+             "(%zu, %zu, %zu), %zu ends joined to its roads",
+             out.roads, out.segments, out.nodes, t.Roads() - shippedRoads, shippedSegments, shippedNodes, shippedRoads, out.joins);
+    return true;
+}
+
+bool SpliceRoadGraph(std::vector<u8>& region, std::vector<u8>& hot, const std::vector<u8>& payload) {
+    size_t at = 0, size = 0;
+    if (!FindChunk(region, at, size)) return false;
+    const size_t start = (at + 15) & ~(size_t)15;
+    const long delta = (long)(start - at + payload.size()) - (long)size;
+    if (delta % 16) return false;
+    region.erase(region.begin() + (std::ptrdiff_t)start, region.begin() + (std::ptrdiff_t)(at + size));
+    region.insert(region.begin() + (std::ptrdiff_t)start, payload.begin(), payload.end());
+    const u32 grown = (u32)((long)size + delta);
+    Put<u32>(region, at - 4, grown);
+    if (delta && hot.size() >= 16 && hot.size() % 16 == 0) {
+        for (size_t row = 16; row + 16 <= hot.size(); row += 16) {
+            const u32 offset = Get<u32>(hot, row + 8);
+            if (offset == at - 8) Put<u32>(hot, row + 4, grown);
+            else if (offset > at - 8) Put<u32>(hot, row + 8, (u32)((long)offset + delta));
+        }
+    }
+    return true;
+}
+
+} // namespace nfs

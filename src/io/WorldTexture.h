@@ -57,6 +57,12 @@ u32 NewTextureHost(u32 hash);
 void SetNewTextureSide(u32 hash, u32 side);
 u32 NewTextureSide(u32 hash);
 
+// io::EncodeForSlot with the result kept in textures.cache beside the kept images, by image, size, format and
+// levels (and `alphaOf`, the texture whose alpha `alphaFrom` is): an image not written since is not encoded again.
+bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, u32 mips, std::vector<u8>& pixels,
+                  std::wstring& error, const std::vector<u32>* alphaFrom = nullptr, u32 alphaWidth = 0,
+                  u32 alphaHeight = 0, u32 alphaOf = 0);
+
 bool StageNewWorldTexture(nfs::World& world, const std::string& name, u32 like, const std::wstring& keptFile,
                           std::wstring& error);
 

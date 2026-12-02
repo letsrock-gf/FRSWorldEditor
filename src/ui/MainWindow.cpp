@@ -641,7 +641,7 @@ void MainWindow::OnCreate() {
                                  0, 0, 10, 10, window_, (HMENU)IDC_LIB_USED, instance_, nullptr);
     libList_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
                                  WS_CHILD | WS_TABSTOP | LVS_ICON | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
-                                     LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS,
+                                     LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS | LVS_OWNERDATA,
                                  0, 0, 10, 10, window_, (HMENU)IDC_LIB_LIST, instance_, nullptr);
     catalog_.Attach(libList_, libShelf_, sideSearch_, libUsed_);
     catalog_.SetThumbnails([this](const nfs::SolidObject& model, std::vector<u32>& pixels) {

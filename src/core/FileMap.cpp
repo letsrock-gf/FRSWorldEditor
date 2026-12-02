@@ -5,6 +5,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <thread>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -96,11 +100,37 @@ bool FileMap::Reserve(u64 size) {
     return true;
 }
 
+// Where Preload has already read a part to: the Load that follows finds its address here, once.
+static std::unordered_set<const u8*> g_preloaded;
+
+static bool LoadPart(u8* target, const std::wstring& path, u64 size);
+
+void FileMap::Preload(const std::vector<Part>& parts) {
+    if (!reserved_) return;
+    std::atomic<size_t> next{ 0 };
+    std::vector<char> done(parts.size(), 0);
+    const auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < parts.size();) {
+            const Part& part = parts[i];
+            if (part.size && part.offset + part.size <= size_)
+                done[i] = LoadPart(const_cast<u8*>(base_) + part.offset, part.path, part.size);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < std::clamp(std::thread::hardware_concurrency(), 2u, 12u); ++t) threads.emplace_back(work);
+    for (std::thread& thread : threads) thread.join();
+    for (size_t i = 0; i < parts.size(); ++i)
+        if (done[i]) g_preloaded.insert(base_ + parts[i].offset);
+}
+
 bool FileMap::Load(u64 offset, const std::wstring& path, u64 size) {
     if (!reserved_ || offset + size > size_) return false;
     if (size == 0) return true;
+    if (g_preloaded.erase(base_ + offset)) return true;
+    return LoadPart(const_cast<u8*>(base_) + offset, path, size);
+}
 
-    u8* target = const_cast<u8*>(base_) + offset;
+static bool LoadPart(u8* target, const std::wstring& path, u64 size) {
     if (!::VirtualAlloc(target, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) {
         LOG_ERROR("cannot commit %llu bytes for %s (win32 error %lu)",
                   (unsigned long long)size, Narrow(path).c_str(), ::GetLastError());
@@ -131,6 +161,9 @@ bool FileMap::Load(u64 offset, const std::wstring& path, u64 size) {
 
 void FileMap::Close() {
     if (reserved_) {
+        // Nothing preloaded into this range may answer for whatever is reserved there next.
+        for (auto at = g_preloaded.begin(); at != g_preloaded.end();)
+            at = (*at >= base_ && *at < base_ + size_) ? g_preloaded.erase(at) : std::next(at);
         if (base_) ::VirtualFree(const_cast<u8*>(base_), 0, MEM_RELEASE);
         base_ = nullptr;
         reserved_ = false;

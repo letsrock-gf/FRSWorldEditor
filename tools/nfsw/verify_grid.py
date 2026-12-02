@@ -42,7 +42,8 @@ old = grid(L.TRACKS + r"\frs-original\STREAML5RA_25000.BUN")
 fail = []
 for index, lists in old.items():
     n = new.get(index)
-    if n is None or n[0][:len(lists[0])] != lists[0] or n[1:] != lists[1:]:
+    # list 3 (road segments) only gains entries, at its end: the road graph's new segments (verify_roadgraph.py)
+    if n is None or n[0][:len(lists[0])] != lists[0] or n[1:3] != lists[1:3] or n[3][:len(lists[3])] != lists[3]:
         fail.append("cell %d lost shipped entries" % index)
 print("cells shipped %d, now %d; entries shipped %d, now %d" % (
     len(old), len(new), sum(len(v[0]) for v in old.values()), sum(len(v[0]) for v in new.values())))

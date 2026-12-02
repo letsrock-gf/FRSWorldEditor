@@ -286,8 +286,15 @@ void ModelCatalog::Fill() {
     const Shelf shelf = shelfIndex >= 0 && (size_t)shelfIndex < shelfList_.size()
                             ? shelfList_[(size_t)shelfIndex] : Shelf{};
 
+    // A list made with LVS_OWNERDATA is only told how many items there are and asks for each one it shows
+    // (OnNotify): laying out one item a model took the window 10 s at every opening of the map (02/12).
+    const bool ownerData = (::GetWindowLongPtrW(list_, GWL_STYLE) & LVS_OWNERDATA) != 0;
     ::SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(list_);
+    if (ownerData) {
+        ListView_SetItemState(list_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    } else {
+        ListView_DeleteAllItems(list_);
+    }
     shown_.clear();
     // What was waiting belongs to the page that is no longer there.
     pending_.clear();
@@ -301,6 +308,7 @@ void ModelCatalog::Fill() {
             continue;
         if (!needle.empty() && Lower(row.name).find(needle) == std::wstring::npos) continue;
         shown_.push_back(i);
+        if (ownerData) continue;
 
         LVITEMW item{};
         item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
@@ -310,7 +318,12 @@ void ModelCatalog::Fill() {
         item.lParam = (LPARAM)i;
         ListView_InsertItem(list_, &item);
     }
+    if (ownerData) {
+        ListView_SetItemCountEx(list_, shown_.size(), 0);
+        if (!shown_.empty()) ListView_EnsureVisible(list_, 0, FALSE);
+    }
     ::SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
+    if (ownerData) ::InvalidateRect(list_, nullptr, TRUE);
     if (onSelect) onSelect();
 }
 
@@ -344,8 +357,15 @@ bool ModelCatalog::OnNotify(const NMHDR* header) {
             return true;
         case LVN_GETDISPINFOW: {
             auto* info = (NMLVDISPINFOW*)header;
+            size_t index = (size_t)info->item.lParam;
+            if (::GetWindowLongPtrW(list_, GWL_STYLE) & LVS_OWNERDATA) {
+                // The item's place in the page shown: its row, and its name when asked.
+                if (info->item.iItem < 0 || (size_t)info->item.iItem >= shown_.size()) return true;
+                index = shown_[(size_t)info->item.iItem];
+                if ((info->item.mask & LVIF_TEXT) && index < rows_.size() && info->item.pszText && info->item.cchTextMax > 0)
+                    ::lstrcpynW(info->item.pszText, rows_[index].name.c_str(), info->item.cchTextMax);
+            }
             if (!(info->item.mask & LVIF_IMAGE)) return true;
-            const size_t index = (size_t)info->item.lParam;
             if (index >= rows_.size()) return true;
             const u32 hash = PictureKey(rows_[index]);
             const auto found = imageOf_.find(hash);

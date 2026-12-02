@@ -793,6 +793,15 @@ ByteSpan World::SectionBytes(const Section& section) const {
 
 void World::LoadAllSections(void (*progress)(size_t, size_t, void*), void* userData) {
     const auto& sections = table_.Sections();
+    if (IsWorld()) {
+        // Every section file read first, several at a time (FileMap::Preload): one after the other on this
+        // thread they were most of the time the map takes to open (02/12).
+        std::vector<FileMap::Part> parts;
+        for (size_t i = 0; i < sections.size(); ++i)
+            if (sectionToLoaded_[i] == -1 && sections[i].streamSize)
+                parts.push_back({ sections[i].streamOffset, sections[i].sourcePath, sections[i].streamSize });
+        stream_.Preload(parts);
+    }
     for (size_t i = 0; i < sections.size(); ++i) {
         LoadSection(sections[i]);
         if (progress) progress(i + 1, sections.size(), userData);

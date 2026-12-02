@@ -201,7 +201,18 @@ void CollisionPack::ResolveBarriers() const {
     // (barrierMismatches, logged with the collision meshes' build time).
     static bool withoutIndex = false;
     groundCells_.clear();
-    for (size_t i = 0; i < count && !withoutIndex; ++i) {
+    if (!withoutIndex) BuildGroundCells();
+    struct DropCells {   // the index is only right for the polygons as they are now
+        std::unordered_map<long long, std::vector<u32>>& cells;
+        ~DropCells() { cells.clear(); }
+    } dropCells{ groundCells_ };
+    ResolveWithCells(withoutIndex);
+}
+
+void CollisionPack::BuildGroundCells() const {
+    const size_t count = polygons.size();
+    groundCells_.clear();
+    for (size_t i = 0; i < count; ++i) {
         const CollisionPolygon& p = polygons[i];
         if (p.barrier || p.Vertical()) continue;
         float low[2] = { p.corners[0].x, p.corners[0].y }, high[2] = { p.corners[0].x, p.corners[0].y };
@@ -216,11 +227,10 @@ void CollisionPack::ResolveBarriers() const {
             for (long long y = (long long)std::floor((low[1] - kCellMargin) / kCellSize); y <= (long long)std::floor((high[1] + kCellMargin) / kCellSize); ++y)
                 groundCells_[CellKey(x, y)].push_back((u32)i);
     }
-    struct DropCells {   // the index is only right for the polygons as they are now
-        std::unordered_map<long long, std::vector<u32>>& cells;
-        ~DropCells() { cells.clear(); }
-    } dropCells{ groundCells_ };
+}
 
+void CollisionPack::ResolveWithCells(bool& withoutIndex) const {
+    const size_t count = polygons.size();
     // The layers under each end; a barrier with one choice is settled.
     std::vector<std::vector<float>> under(count * 2);
     std::vector<char> settled(count, 0);

@@ -315,6 +315,17 @@ elif os.path.exists(lay):
         if k == 0x34110:
             table, count = p + 8, n // 208
         p += 8 + n
+    def no_graph(d):   # without the road graph (chunk 0x3B800, grown by baked roads: verify_roadgraph.py checks it)
+        q = 0
+        while q < len(d):
+            k, n = struct.unpack_from("<II", d, q)
+            if k == 0x3B800:
+                assert q > table, "the road graph comes before the section table"
+                return d[:q + 4] + d[q + 8 + n:]
+            q += 8 + n
+        return d
+    if len(a) != len(b):
+        a, b = no_graph(a), no_graph(b)
     diff = [i for i in range(len(a)) if a[i] != b[i]] if len(a) == len(b) else None
     check(diff is not None, "L5RA.BUN: same size as shipped")
     entries = sorted({(i - table) // 208 for i in diff or []})

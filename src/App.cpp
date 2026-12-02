@@ -1,4 +1,5 @@
 #include "core/Log.h"
+#include "core/StallWatch.h"
 #include "io/WorldMesh.h"
 #include "ui/DarkTheme.h"
 #include "ui/MainWindow.h"
@@ -89,7 +90,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     double previous = SecondsNow();
     MSG message{};
 
+    StallWatch::Start();
     while (true) {
+        StallWatch::Beat();
         if (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) break;
 

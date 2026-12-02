@@ -7,6 +7,7 @@
 #include "io/WorldPlace.h"
 #include "io/WorldTexture.h"
 #include "nfs/TextureDecode.h"
+#include "nfs/WorldRoadGraph.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -503,6 +504,9 @@ constexpr u32 kChunkWorldCollisionGrid = 0x0003B802;
 // ponytail: the grid's section is only reached when it has collision edits of its own (true of every list so
 // far); write it unconditionally when a list comes along with collision in own sections only.
 std::vector<nfs::GridEntry> pendingGrid;
+// The road graph's new segments for the grid's list 3 (nfs/WorldRoadGraph.h), set by the save under way.
+// ponytail: they reach the grid only when its section is written, as above; a bake always adds collision.
+std::vector<nfs::GridEntry> roadCells;
 u32 foreignArticleId = 1000000;
 void ResetCollisionPass() {
     pendingGrid.clear();
@@ -642,12 +646,16 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
         grown.insert(grown.end(), pendingGrid.begin(), pendingGrid.end());
         pendingGrid.clear();
     }
-    if (haveGrid && !grown.empty()) {
+    if (haveGrid && (!grown.empty() || !roadCells.empty())) {
         Splice splice;
         splice.at   = (size_t)(grid.raw.data - bytes.data());
         splice.size = grid.raw.size;
         // ponytail: false = nothing new or not the shipped layout; then left as it is.
-        if (nfs::AddToCollisionGrid(grid.raw, grown, splice.payload)) splices.push_back(std::move(splice));
+        if (nfs::AddToCollisionGrid(grid.raw, grown, splice.payload, &roadCells)) {
+            splices.push_back(std::move(splice));
+            if (!roadCells.empty()) LOG_INFO("NFS World: %zu road segments listed in the collision grid", roadCells.size());
+            roadCells.clear();
+        }
     }
     std::sort(splices.begin(), splices.end(), [](const Splice& a, const Splice& b) { return a.at < b.at; });
     // From the end, so the earlier offsets stay good.
@@ -1040,8 +1048,10 @@ size_t StageTextureReplacement(nfs::World& world, u32 hash, const std::wstring& 
                                        nfs::DecodeTexture(copy, 0, stored, storedWidth, storedHeight) &&
                                        storedWidth == slot.width && storedHeight == slot.height;
                 std::vector<u8> bytes;
-                if (!EncodeForSlot(imagePath, width, height, fourcc, mips, bytes, error,
-                                   keepAlpha ? &stored : nullptr, storedWidth, storedHeight))
+                // Kept in textures.cache: reading, resampling and compressing every replaced texture again
+                // was a third of opening the map (02/12).
+                if (!EncodeCached(imagePath, width, height, fourcc, mips, bytes, error,
+                                  keepAlpha ? &stored : nullptr, storedWidth, storedHeight, hash))
                     return false;
                 found = encoded.emplace(key, std::move(bytes)).first;
             }
@@ -1102,6 +1112,7 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
     // With FRS_WRITE_TRACKS the list is read from where a scripted run wrote it.
     bool redirected = false;
     const std::wstring tracksFolder = TargetFolder(realTracksFolder, redirected);
+    nfs::WorldGraphRoads().clear();
     FILE* file = nullptr;
     if (::_wfopen_s(&file, EditsPath(tracksFolder, world).c_str(), L"rt") != 0 || !file) return 0;
 
@@ -1211,6 +1222,19 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
                 world.textureReplacements.push_back({ hash, fileName });
                 ++applied;
             }
+            continue;
+        }
+        if (line[0] == 'G') {
+            // A leg of a road in the game's road graph: road, lanes, widths, its curve's four points.
+            unsigned road = 0;
+            nfs::GraphLeg leg;
+            if (std::sscanf(line, "G %u %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &road, &leg.forward, &leg.backward,
+                            &leg.laneWidth, &leg.shoulder, &leg.median, &leg.p0.x, &leg.p0.y, &leg.p0.z, &leg.p1.x, &leg.p1.y,
+                            &leg.p1.z, &leg.p2.x, &leg.p2.y, &leg.p2.z, &leg.p3.x, &leg.p3.y, &leg.p3.z) != 18 || road > 100000)
+                continue;
+            if (nfs::WorldGraphRoads().size() <= road) nfs::WorldGraphRoads().resize(road + 1);
+            nfs::WorldGraphRoads()[road].legs.push_back(leg);
+            ++applied;
             continue;
         }
         if (line[0] == 'Z' && line[1] == 'M') {
@@ -1424,6 +1448,7 @@ size_t ResidentBytes(const u8* data, size_t size) {
 
 bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldWriteReport& report) {
     nfs::gridRowsWest = 0;   // set again by this save's collision grid, when it reaches west of the shipped one
+    ResetShippedPlacements();
     bool redirected = false;
     const std::wstring target = TargetFolder(tracksFolder, redirected);
     if (!redirected && GameIsRunning()) {
@@ -1457,6 +1482,26 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     }
 
     std::string list;
+    // The roads baked into the game's road graph (nfs/WorldRoadGraph.h): one G line a leg, and the graph
+    // itself now, so the collision grid written with the sections can name its new segments.
+    nfs::RoadGraph roadGraph;
+    roadCells.clear();
+    for (size_t r = 0; r < nfs::WorldGraphRoads().size(); ++r)
+        for (const nfs::GraphLeg& leg : nfs::WorldGraphRoads()[r].legs) {
+            char line[400];
+            std::snprintf(line, sizeof(line), "G %zu %d %d %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+                          r, leg.forward, leg.backward, leg.laneWidth, leg.shoulder, leg.median, leg.p0.x, leg.p0.y, leg.p0.z,
+                          leg.p1.x, leg.p1.y, leg.p1.z, leg.p2.x, leg.p2.y, leg.p2.z, leg.p3.x, leg.p3.y, leg.p3.z);
+            list += line;
+        }
+    if (!nfs::WorldGraphRoads().empty()) {
+        std::wstring why;
+        if (!nfs::BuildRoadGraph(shippedRegion, nfs::WorldGraphRoads(), roadGraph, why)) {
+            report.error = L"The roads' traffic and GPS could not be written: " + why;
+            return false;
+        }
+        roadCells = roadGraph.cells;
+    }
     for (const auto& replacement : world.textureReplacements) {
         char line[400];
         std::snprintf(line, sizeof(line), "T %08X %ls\n", replacement.hash, replacement.file.c_str());
@@ -1744,7 +1789,11 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
         const std::wstring live = target + L"\\" + name, kept = backups + L"\\" + name;
         const bool zones = !world.zoneOutlines.empty();
         const bool gridWest = nfs::gridRowsWest > 0;
-        if (!grownSections.empty() || !propIds.added.empty() || zones || gridWest || Exists(kept)) {
+        const bool graph = !roadGraph.payload.empty();
+        if (graph && !roadCells.empty())
+            LOG_WARN("NFS World: the collision grid's section was not written by this save, so the roads' %zu new "
+                     "segments are not in its lists", roadCells.size());
+        if (!grownSections.empty() || !propIds.added.empty() || zones || gridWest || graph || Exists(kept)) {
             std::vector<u8> layout;
             // The shipped table: the copy kept here, else the one kept in the
             // game's own folder (a scripted run writes elsewhere, and the
@@ -1770,7 +1819,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                 return false;
             }
 
-            if (grownSections.empty() && propIds.added.empty() && !zones && !gridWest) {
+            if (grownSections.empty() && propIds.added.empty() && !zones && !gridWest && !graph) {
                 if (!WriteWhole(live, layout.data(), layout.size())) {
                     report.error = L"Could not put back " + live;
                     return false;
@@ -1824,7 +1873,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                     }
                     LOG_INFO("NFS World: collision grid widened %d rows to the west in %S", nfs::gridRowsWest, live.c_str());
                 }
-                if (!propIds.added.empty() || zones) {
+                if (!propIds.added.empty() || zones || graph) {
                     // The HOT index comes and goes with the region file.
                     const std::wstring hotName = world.Region() + L".HOT";
                     const std::wstring hotLive = target + L"\\" + hotName, hotKept = backups + L"\\" + hotName;
@@ -1847,6 +1896,15 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                     if (!propIds.bounds.empty())
                         LOG_INFO("NFS World: %zu collision bounds added to %S (0x8003B900)", propIds.bounds.size() / 96,
                                  live.c_str());
+                    if (graph) {
+                        if (!nfs::SpliceRoadGraph(layout, hot, roadGraph.payload)) {
+                            report.error = L"The road graph of " + live + L" could not be written.";
+                            return false;
+                        }
+                        LOG_INFO("NFS World: %zu roads in the road graph of %S (0x3B800): %zu segments, %zu nodes, %zu ends "
+                                 "joined to the game's roads", roadGraph.roads, live.c_str(), roadGraph.segments,
+                                 roadGraph.nodes, roadGraph.joins);
+                    }
                     // Last: it moves what follows the visibility container.
                     if (zones && !GrowZones(layout, hot, world.zoneOutlines)) {
                         report.error = L"The streaming zones of " + live + L" could not be widened (an outline of more "

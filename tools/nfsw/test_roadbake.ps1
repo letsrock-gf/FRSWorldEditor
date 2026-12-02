@@ -166,5 +166,6 @@ Same 'B1' 'C1'
 "--- A1: verify_grid";      python "$tools\verify_grid.py" "$Out\A1" | Select-Object -Last 4
 "--- A1: verify_zones";     python "$tools\verify_zones.py" "$Out\A1" "$game\TRACKS" | Select-Object -Last 12
 "--- A1: verify_table";     python "$tools\verify_table.py" "$Out\A1" "$game\TRACKS\frs-original\L5RA.BUN" "$game\TRACKS\frs-original" "$game\TRACKS" | Select-Object -Last 4
+"--- A1: verify_roadgraph"; python "$tools\verify_roadgraph.py" "$game\TRACKS\frs-original\L5RA.BUN" "$Out\A1\L5RA.BUN" "$Out\A1\STREAML5RA_25000.BUN" | Select-Object -Last 12
 "--- A2: verify_roadbake --undone"; python "$tools\verify_roadbake.py" "$Out\A2" "$game\TRACKS" --undone | Select-Object -Last 4
 "--- C2: verify_roadbake --unbaked"; python "$tools\verify_roadbake.py" "$Out\C2" "$game\TRACKS" --unbaked | Select-Object -Last 4

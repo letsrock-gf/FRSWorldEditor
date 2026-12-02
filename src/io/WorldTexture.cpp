@@ -663,13 +663,15 @@ bool KeptImageSize(const std::wstring& image, u32& width, u32& height) {
 // files are still read, once each: what they hold goes into textures.cache. A kept image that was written
 // again is compressed again.
 bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, u32 mips, std::vector<u8>& pixels,
-                  std::wstring& error) {
+                  std::wstring& error, const std::vector<u32>* alphaFrom, u32 alphaWidth, u32 alphaHeight, u32 alphaOf) {
     namespace fs = std::filesystem;
     const fs::path source(image);
     u64 stamp[2] = {};
     const bool failed = !ImageStamp(source, stamp);
     wchar_t tail[64];
-    ::swprintf_s(tail, L".%ux%u.%08X.%u.bin", width, height, fourCc, mips);
+    // With another texture's alpha (a replaced game texture keeps its own): kept under that texture's hash too.
+    if (alphaFrom) ::swprintf_s(tail, L".%ux%u.%08X.%u.a%08X.bin", width, height, fourCc, mips, alphaOf);
+    else ::swprintf_s(tail, L".%ux%u.%08X.%u.bin", width, height, fourCc, mips);
     const std::wstring key = source.filename().wstring() + tail;
     KeptTextureFile* packed = nullptr;
     if (!failed) {
@@ -700,7 +702,7 @@ bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, 
             }
         }
     }
-    if (!EncodeForSlot(image, width, height, fourCc, mips, pixels, error)) return false;
+    if (!EncodeForSlot(image, width, height, fourCc, mips, pixels, error, alphaFrom, alphaWidth, alphaHeight)) return false;
     if (packed) {
         KeepRecord(*packed, key, stamp, width, height, pixels.data(), pixels.size());
     } else if (!failed) {

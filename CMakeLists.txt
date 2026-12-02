@@ -14,6 +14,7 @@ add_executable(FRSWorldEditor WIN32
 
     src/core/Log.cpp
     src/core/FileMap.cpp
+    src/core/StallWatch.cpp
 
     src/io/CollisionExport.cpp
     src/io/CollisionImport.cpp
@@ -53,6 +54,7 @@ add_executable(FRSWorldEditor WIN32
     src/nfs/Jdlz.cpp
     src/nfs/Collision.cpp
     src/nfs/WorldCollision.cpp
+    src/nfs/WorldRoadGraph.cpp
     src/nfs/Preculler.cpp
     src/nfs/Scenery.cpp
     src/nfs/CityZones.cpp

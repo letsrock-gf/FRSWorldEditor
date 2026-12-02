@@ -19,6 +19,7 @@
 #include "nfs/SceneryEdit.h"
 #include "nfs/TextureDecode.h"
 #include "nfs/World.h"
+#include "nfs/WorldRoadGraph.h"
 #include "render/CollisionMesh.h"
 #include "render/RenderExtension.h"
 #include "roads/RoadBake.h"
@@ -7422,6 +7423,98 @@ private:
         return failed == widen.size() ? 0 : world->zoneOutlines.size();
     }
 
+    // NFS World: the roads as chains for the game's road graph (nfs/WorldRoadGraph.h), which the Save that
+    // ends the bake writes into the region file. A chain runs on through every node where just two roads meet.
+    // ponytail: a road shifted off its line (Segment::shift) goes in on the line, and "Traffic: no" with
+    // "GPS: yes" still gets traffic -- the game's graph has no flag that tells the two apart.
+    std::wstring SetWorldGraph() {
+        std::vector<nfs::GraphRoad>& out = nfs::WorldGraphRoads();
+        out = WorldGraphOf();
+        if (out.empty()) return L"no roads for traffic";
+        size_t legs = 0;
+        for (const nfs::GraphRoad& road : out) legs += road.legs.size();
+        return Fmt(L"%zu roads (%zu stretches) go into the game's road graph for its traffic and GPS", out.size(), legs);
+    }
+
+    std::vector<nfs::GraphRoad> WorldGraphOf() const {
+        std::vector<nfs::GraphRoad> out;
+        const auto leader = [&](u32 id) {
+            for (int guard = 0; guard < 8; ++guard) {
+                const roads::Node* n = network_.FindNode(id);
+                if (!n || !n->follow) break;
+                id = n->follow;
+            }
+            return id;
+        };
+        std::vector<const roads::Segment*> segments;
+        std::map<u32, std::vector<const roads::Segment*>> at;
+        for (const roads::Segment& s : network_.Segments()) {
+            if (s.profile.keepGround) continue;            // stands in for a game road, which has its own
+            if (!s.profile.traffic && !s.profile.gps) continue;
+            if (s.profile.Lanes() <= 0 || leader(s.a) == leader(s.b)) continue;
+            segments.push_back(&s);
+            at[leader(s.a)].push_back(&s);
+            at[leader(s.b)].push_back(&s);
+        }
+        const auto legOf = [&](const roads::Segment& s, bool reversed) {
+            const roads::Curve c = network_.CurveOf(s);
+            nfs::GraphLeg leg{ c.p0, c.p1, c.p2, c.p3 };
+            // Ends that stand for another node (a split highway's) meet at that node.
+            if (const roads::Node* n = network_.FindNode(leader(s.a))) { leg.p1 += n->position - leg.p0; leg.p0 = n->position; }
+            if (const roads::Node* n = network_.FindNode(leader(s.b))) { leg.p2 += n->position - leg.p3; leg.p3 = n->position; }
+            leg.forward = s.profile.lanesForward;
+            leg.backward = s.profile.lanesBackward;
+            leg.laneWidth = s.profile.laneWidth;
+            leg.shoulder = std::max(s.profile.ShoulderAt(-1), s.profile.ShoulderAt(1));
+            leg.median = s.profile.MedianWidth();
+            if (reversed) { std::swap(leg.p0, leg.p3); std::swap(leg.p1, leg.p2); std::swap(leg.forward, leg.backward); }
+            return leg;
+        };
+        std::set<const roads::Segment*> used;
+        // First the chains that start where roads meet or end, then what is left: rings.
+        for (int pass = 0; pass < 2; ++pass)
+            for (const roads::Segment* first : segments)
+                for (const u32 end : { first->a, first->b }) {
+                    if (used.count(first)) break;
+                    u32 node = leader(end);
+                    if (pass == 0 && at[node].size() == 2) continue;
+                    nfs::GraphRoad road;
+                    for (const roads::Segment* s = first; s && !used.count(s);) {
+                        used.insert(s);
+                        const bool reversed = leader(s->a) != node;
+                        road.legs.push_back(legOf(*s, reversed));
+                        node = leader(reversed ? s->a : s->b);
+                        const auto& here = at[node];
+                        s = here.size() == 2 ? (here[0] == s ? here[1] : here[0]) : nullptr;
+                    }
+                    out.push_back(std::move(road));
+                }
+        return out;
+    }
+
+    // NFS World's road graph as the next bake would leave it, for the Road Graph view.
+    void RefreshWorldGraph() {
+        nfs::World* world = app_.World();
+        if (!world || (graphBuilt_ == network_.Revision() && graphRegion_ == world->Region())) return;
+        if (graphRegion_ != world->Region() || graphShipped_.empty()) {
+            // The region file as shipped: the copy the first save kept, else the game's.
+            const std::wstring name = world->Region() + L".BUN";
+            std::ifstream in(app_.TracksFolder() + L"\\frs-original\\" + name, std::ios::binary);
+            if (!in) { in.clear(); in.open(app_.TracksFolder() + L"\\" + name, std::ios::binary); }
+            graphShipped_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            graphRegion_ = world->Region();
+        }
+        graphBuilt_ = network_.Revision();
+        nfs::RoadGraph graph;
+        graph.wantLines = true;
+        std::wstring error;
+        if (!nfs::BuildRoadGraph(graphShipped_, WorldGraphOf(), graph, error)) LOG_WARN("road graph view: %S", error.c_str());
+        worldLines_ = std::move(graph.lines);
+        app_.Status(Fmt(L"Road graph: %zu roads of yours in it, %zu ends joined to the game's roads (green: yours, "
+                        L"yellow: a road of the game's cut where one joins, white: the game's, grey: inside junctions). "
+                        L"An end joins when it stops within 30 m of a road of the game's.", graph.roads, graph.joins));
+    }
+
     bool WriteRoutes(std::wstring& summary) {
         nfs::World* world = app_.World();
         if (!world) return false;
@@ -8084,11 +8177,16 @@ private:
     roads::RoadProfile copiedRoad_;
     bool haveCopiedRoad_ = false;
     u32 copiedFrom_ = 0;
+    // A group's heading > Copy: that group's editable rows, as the panel showed them.
+    std::wstring copiedGroup_;
+    std::map<int, std::wstring> copiedGroupValues_;
+    u32 copiedGroupFrom_ = 0;
     std::vector<DrawBatch> batches_;
     bool graphView_ = false;
     u64 graphBuilt_ = 0;
     std::wstring graphRegion_;
     std::vector<u8> graphShipped_;
+    std::vector<nfs::GraphLine> worldLines_;   // NFS World: the graph's segments as lines
     nfs::routes::Graph graph_;
     std::set<u16> ourRoutes_;
     std::vector<UndoState> undo_;
@@ -9093,9 +9191,26 @@ void RoadsExtension::ApplyRoad(roads::RoadProfile& p, int only) {
 }
 
 void RoadsExtension::DrawRouteGraph(IDirect3DDevice9* device, const Camera& camera, WorldRenderer& renderer) {
-    RefreshGraph();
     struct Vertex { float x, y, z; D3DCOLOR colour; };
     std::vector<Vertex> lines;
+    if (nfs::IsWorld()) {
+        RefreshWorldGraph();
+        const Vec3 eye = camera.Position();
+        static const D3DCOLOR kColours[] = { 0xFFE8E8E8, 0xFF808080, 0xFF40FF60, 0xFFFFD040 };
+        for (const nfs::GraphLine& l : worldLines_) {
+            if (std::fabs(l.a.x - eye.x) > 900.0f || std::fabs(l.a.y - eye.y) > 900.0f) continue;
+            lines.push_back({ l.a.x, l.a.y, l.a.z + 0.6f, kColours[l.kind] });
+            lines.push_back({ l.b.x, l.b.y, l.b.z + 0.6f, kColours[l.kind] });
+        }
+        if (lines.empty()) return;
+        renderer.BeginOverlay(device);
+        device->SetRenderState(D3DRS_ZENABLE, FALSE);
+        device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        device->DrawPrimitiveUP(D3DPT_LINELIST, (UINT)(lines.size() / 2), lines.data(), sizeof(Vertex));
+        renderer.EndOverlay(device);
+        return;
+    }
+    RefreshGraph();
     const auto line = [&](float x0, float y0, float z0, float x1, float y1, float z1, D3DCOLOR c) {
         lines.push_back({ x0, y0, z0, c });
         lines.push_back({ x1, y1, z1, c });
@@ -9561,6 +9676,7 @@ bool RoadsExtension::RemoveBaked(size_t& removed) {
     if (!world) return false;
     // The streaming zones the last bake widened go back as shipped (only the bake widens them).
     if (nfs::IsWorld()) world->zoneOutlines = world->manualZoneOutlines;   // hand-widened ones stay
+    nfs::WorldGraphRoads().clear();   // and its roads leave the game's road graph
     std::vector<u32> hashes;
     for (const nfs::SolidObject* model : world->AllModels())
         if (model && roads::IsBakedRoadModel(model->name) &&
@@ -10600,7 +10716,7 @@ void RoadsExtension::Bake() {
     const bool worldGame = nfs::IsWorld();
     std::wstring routes;
     if (worldGame) {
-        routes = L"traffic and GPS were NOT written (NFS World's road graph is not supported yet)";
+        // Set after what the last bake made has come out (RemoveBaked empties it).
     } else {
         progress.Step(L"Writing the traffic and GPS routes...");
         if (!WriteRoutes(routes)) {
@@ -10609,7 +10725,6 @@ void RoadsExtension::Bake() {
             return;
         }
     }
-    LOG_INFO("roads: %S", routes.c_str());
     // NFS World: what the last bake made comes out first, in memory (the
     // region is not reopened before the save, which would drop the rest).
     size_t removed = 0;
@@ -10618,6 +10733,8 @@ void RoadsExtension::Bake() {
                      MB_ICONWARNING);
         return;
     }
+    if (worldGame) routes = SetWorldGraph();
+    LOG_INFO("roads: %S", routes.c_str());
     std::vector<roads::Pole> poles;
     progress.Step(L"Building the roads, buildings and ground...");
     std::vector<roads::MeshPiece> pieces = network_.BuildMesh(&poles);
