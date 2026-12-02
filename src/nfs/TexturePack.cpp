@@ -55,6 +55,22 @@ constexpr size_t kWorldTexDataSize      = 0x4C;
 constexpr size_t kWorldTexDataOffset    = 0x50;
 constexpr size_t kWorldTexNameLength    = 0x90;
 constexpr size_t kWorldFormatFourCc     = 0x0C;
+// The scroll, read by nfsw.exe 0x62BBD0 (s) / 0x62BC20 (t) into 0x7493F0: u8 type
+// (0 none, 1 smooth, 2 in steps), i16 step in 1/256 s, i16 speeds in 1/4096 per
+// second -- not UG2's 1/256. 42 shipped textures move (waterfalls, neon, tickers).
+constexpr size_t kWorldTexScrollType    = 0x35;
+constexpr size_t kWorldTexScrollStep    = 0x3C;
+constexpr size_t kWorldTexScrollS       = 0x3E;
+constexpr size_t kWorldTexScrollT       = 0x40;
+
+void ReadWorldScroll(ByteSpan entry, Texture& texture) {
+    texture.scrollType = entry.read<u8>(kWorldTexScrollType);
+    texture.scrollStep = entry.read<i16>(kWorldTexScrollStep) / 256.0f;
+    texture.scrollS    = entry.read<i16>(kWorldTexScrollS) / 4096.0f;
+    texture.scrollT    = entry.read<i16>(kWorldTexScrollT) / 4096.0f;
+    if (texture.scrollType > 2 || (texture.scrollS == 0.0f && texture.scrollT == 0.0f)) texture.scrollType = 0;
+    if (!(texture.scrollStep > 0.0f)) texture.scrollStep = 1.0f;
+}
 
 TextureFormat FormatFromFourCc(u32 fourCc) {
     switch (fourCc) {
@@ -110,6 +126,35 @@ static Texture ReadHeader(ByteSpan entry, ByteSpan format) {
     return texture;
 }
 
+// 0xB3312000 > 0xB3312004 per animation > 0x33312001 (44 bytes: 8 bytes the game
+// links it by, name[16], hash, u8 frame count, u8 fps, u8 clock (0 game, else
+// real time), zeros) and 0x33312002 (12 bytes a frame: texture hash, then 8
+// bytes the game fills). Read from nfsw.exe 0x74A150 / 0x74A330 (2026-12-02);
+// 28 of them ship in the STREAML5RA packs (tools/nfsw/tex_motion.py).
+void TexturePack::ReadAnimations(const Chunk& container) {
+    ChunkReader records = ChunkReader::Children(container);
+    Chunk record;
+    while (records.Next(record)) {
+        if (record.id != 0xB3312004u) continue;
+        ByteSpan info, frames;
+        ChunkReader parts = ChunkReader::Children(record);
+        Chunk part;
+        while (parts.Next(part)) {
+            if (part.id == 0x33312001u) info = part.data;
+            else if (part.id == 0x33312002u) frames = part.data;
+        }
+        if (info.size < 0x20) continue;
+        Animation animation;
+        animation.name = ReadFixedName(info, 0x08, 16);
+        animation.hash = info.read<u32>(0x18);
+        const u8 count = info.read<u8>(0x1C);
+        animation.fps = (float)info.read<u8>(0x1D);
+        for (u32 k = 0; k < count && (size_t)(k + 1) * 12 <= frames.size; ++k)
+            animation.frames.push_back(frames.read<u32>((size_t)k * 12));
+        if (animation.frames.size() > 1 && animation.fps > 0.0f) animations_.push_back(std::move(animation));
+    }
+}
+
 bool TexturePack::ParseCompressed(const Chunk& packChunk, ByteSpan index) {
     // Index entries: hash, absolute file offset, compressed size, size, flags, 0.
     const u8* file = packChunk.data.data - packChunk.dataOffset;
@@ -140,6 +185,7 @@ bool TexturePack::ParseCompressed(const Chunk& packChunk, ByteSpan index) {
             texture.baseLevelSize = entry.read<u32>(kWorldTexBaseLevelSize);
             texture.alphaUsage    = (AlphaUsage)std::min<u8>(entry.read<u8>(kWorldTexAlphaUsage), 2);
             texture.alphaBlend    = (AlphaBlend)std::min<u8>(entry.read<u8>(kWorldTexAlphaBlend), 2);
+            ReadWorldScroll(entry, texture);
             texture.fourCc        = entry.sub(tail - kFormatEntrySize, kFormatEntrySize).read<u32>(kWorldFormatFourCc);
             texture.format        = FormatFromFourCc(texture.fourCc);
             const u32 dataSize    = entry.read<u32>(kWorldTexDataSize);
@@ -193,6 +239,7 @@ bool TexturePack::Parse(const Chunk& packChunk) {
                     case kChunkTpkTextureHeaders: headers = part.data; break;
                     case kChunkTpkFormatTable:    formats = part.data; break;
                     case kChunkTpkCompressedIndex: compressed = part.data; break;
+                    case 0xB3312000u: if (IsWorld()) ReadAnimations(part); break;
                     default: break;
                 }
             }
@@ -227,6 +274,7 @@ bool TexturePack::Parse(const Chunk& packChunk) {
             texture.baseLevelSize = entry.read<u32>(kWorldTexBaseLevelSize);
             texture.alphaUsage    = (AlphaUsage)std::min<u8>(entry.read<u8>(kWorldTexAlphaUsage), 2);
             texture.alphaBlend    = (AlphaBlend)std::min<u8>(entry.read<u8>(kWorldTexAlphaBlend), 2);
+            ReadWorldScroll(entry, texture);
 
             if ((i + 1) * kFormatEntrySize <= formats.size) {
                 texture.fourCc = formats.sub(i * kFormatEntrySize, kFormatEntrySize).read<u32>(kWorldFormatFourCc);

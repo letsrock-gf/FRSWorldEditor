@@ -111,7 +111,21 @@ public:
 
     const std::string& Name() const { return name_; }
 
+    // NFS World texture animations (0xB3312000 in the info block): frames that
+    // cycle, all of them textures of this pack (nfsw.exe 0x74A150 links them,
+    // 0x74A240 finds the frames in the same pack, 0x74A330 steps them).
+    struct Animation {
+        std::string      name;
+        u32              hash = 0;     // +0x18 of the record
+        std::vector<u32> frames;       // texture hashes
+        float            fps = 0.0f;   // frame = int(fps * seconds) % frames
+    };
+    const std::vector<Animation>& Animations() const { return animations_; }
+
 private:
+    void ReadAnimations(const Chunk& container);
+    std::vector<Animation> animations_;
+
     // A compressed pack (TRACKS\LOC4DYNTEX.BIN: the sky, the weather and the
     // other textures the game swaps) keeps each texture as an EA-compressed
     // block holding its pixels, then its 124-byte header and 32-byte format.

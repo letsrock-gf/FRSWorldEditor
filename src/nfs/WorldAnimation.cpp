@@ -435,8 +435,12 @@ void WorldAnimations::Parse(ByteSpan layout) {
 //            @0x4C (the first non-zero is drawn); u32 frames @0x64; u32 @0x68
 //            bit 30 = back and forth
 //   0x37240  frames float4x4 each, absolute.
-// Not read: the spins (i16 @0x5C/@0x5E/@0x60, speed @0x6C, applied by
-// 0x74EF90 / 0x74F160); those parts are shown at rest.
+// The spins: i16 rates @0x5C/@0x5E/@0x60 and swing @0x6C (WorldSpin). Of the
+// 352 entities outside the library, 98 spin, 201 swing and 53 only have
+// frames (tools/nfsw/anim_spin.py). The loader would also append a library
+// tree's other entities to a flag-2 part, and copy a parent's spins for flag 4;
+// no shipped file has either (every library tree is one entity, no section
+// entity has a parent), so neither is done here.
 void WorldAnimations::AddWorldSection(const std::vector<Chunk>& chunks, int section) {
     const auto body = [](const Chunk& chunk) {
         const u64 start = (chunk.headerOffset + 0x17) & ~(u64)15;
@@ -445,10 +449,12 @@ void WorldAnimations::AddWorldSection(const std::vector<Chunk>& chunks, int sect
     };
     std::vector<WorldAnimationTree> trees;
     WorldAnimationTree* tree = nullptr;
+    bool library = false;
     for (const Chunk& chunk : chunks) {
         const ByteSpan data = body(chunk);
         if (chunk.id == 0x37220u) {
-            if (data.size >= 16 && data.read<u32>(8) == 25002u) return;   // the library
+            // The library: nothing of it is drawn, its trees lend their spins (loader 0x750B80).
+            library = data.size >= 16 && data.read<u32>(8) == 25002u;
         } else if (chunk.id == 0x37260u) {
             trees.emplace_back();
             tree = &trees.back();
@@ -462,11 +468,25 @@ void WorldAnimations::AddWorldSection(const std::vector<Chunk>& chunks, int sect
             part.fps = 15.0f * ((float)(rate & 15) / 15.0f + (float)std::max(rate >> 4, 1));
             part.model = data.read<u32>(0x48) ? data.read<u32>(0x48) : data.read<u32>(0x4C);
             part.pingPong = (data.read<u32>(0x68) & 0x40000000u) != 0;
+            for (int k = 0; k < 3; ++k) part.spin[k] = data.read<i16>(0x5C + 2 * k);
+            part.swing = data.read<i16>(0x6C);
+            part.flags = data.read<u8>(0x46);
+            part.libraryKeys[0] = data.read<u32>(0x48);
+            part.libraryKeys[1] = data.read<u32>(0x4C);
             tree->parts.push_back(std::move(part));
         } else if (chunk.id == 0x37240u && tree && !tree->parts.empty()) {
             WorldAnimationPart& part = tree->parts.back();
             for (size_t at = 0; at + 64 <= data.size; at += 64) part.baked.push_back(ReadMatrix(data, at));
         }
+    }
+    if (library) {
+        for (const WorldAnimationTree& t : trees) {
+            if (t.parts.empty()) continue;
+            LibrarySpin& spin = library_[t.parts.front().name];
+            for (int k = 0; k < 3; ++k) spin.spin[k] = t.parts.front().spin[k];
+            spin.swing = t.parts.front().swing;
+        }
+        return;
     }
     for (WorldAnimationTree& t : trees) {
         if (t.parts.empty()) continue;
@@ -479,6 +499,69 @@ void WorldAnimations::AddWorldSection(const std::vector<Chunk>& chunks, int sect
         trees_.push_back(std::move(t));
         placements_.insert(placements_.begin() + (std::ptrdiff_t)shipped_++, placement);
     }
+}
+
+bool WorldSpin(const i16 spin[3], i16 swing, double seconds, Mat4& rotation) {
+    // 0x74FCE0 steps the spins only while some axis has a rate above zero.
+    if (!(spin[0] > 0 || spin[1] > 0 || spin[2] > 0)) return false;
+    const double stepped = seconds * 0.5;   // each step takes dt * 0.5 (0xB719E0)
+    double angle[3] = { 0.0, 0.0, 0.0 };
+    for (int k = 0; k < 3; ++k) {
+        if (spin[k] == 0) continue;
+        // 0x7503B0: the swing counts only on an axis with a rate; 0x74F090 makes its table of
+        // int(swing * 2 / (rate * 0.13333) + 0.5) entries: a half sine times the swing.
+        const double amplitude = std::abs((double)swing);
+        const int count = (int)(amplitude * 2.0 / ((double)spin[k] * 0.13333334) + 0.5);
+        if (count <= 0) {
+            // No table: the angle runs at the rate, degrees per stepped second, wrapped to 0..360.
+            angle[k] = std::fmod((double)spin[k] * stepped, 360.0);
+        } else {
+            // 0x74EF90: index = int(t * 30) of the stepped clock; at each wrap the sign flips, so
+            // the part swings one way and back. (The ten-frame hold at mid table is left out: it
+            // depends on the game's frame rate.)
+            const long long ticks = (long long)std::floor(stepped * 30.0);
+            const long long half = ticks / count, index = ticks % count;
+            const double value = std::sin((double)index * 3.14159265358979 / count) * amplitude;
+            angle[k] = (half & 1) ? -value : value;
+        }
+    }
+    // 0x74F160: identity, then x (0x62CFB0), y (0x62D060), z (0x62D110), each on the right.
+    rotation = Mat4::Identity();
+    const auto turn = [&](int axis, double degrees) {
+        if (degrees == 0.0) return;
+        const float c = (float)std::cos(degrees * 3.14159265358979 / 180.0);
+        const float s = (float)std::sin(degrees * 3.14159265358979 / 180.0);
+        Mat4 r = Mat4::Identity();
+        if (axis == 0) { r.m[1][1] = c; r.m[1][2] = s;  r.m[2][1] = -s; r.m[2][2] = c; }
+        if (axis == 1) { r.m[0][0] = c; r.m[0][2] = -s; r.m[2][0] = s;  r.m[2][2] = c; }
+        if (axis == 2) { r.m[0][0] = c; r.m[0][1] = s;  r.m[1][0] = -s; r.m[1][1] = c; }
+        rotation = rotation * r;
+    };
+    for (int k = 0; k < 3; ++k) turn(k, angle[k]);
+    return true;
+}
+
+bool WorldAnimations::PartSpin(const WorldAnimationPart& part, double seconds, Mat4& rotation) const {
+    const i16* spin = part.spin;
+    i16 swing = part.swing;
+    if (part.flags & 2) {
+        // Flag 2: the spins of the library tree named by the part's model hashes (0x750B80).
+        auto found = library_.find(part.libraryKeys[0]);
+        if (found == library_.end()) found = library_.find(part.libraryKeys[1]);
+        if (found == library_.end()) return false;
+        spin = found->second.spin;
+        swing = found->second.swing;
+    }
+    return WorldSpin(spin, swing, seconds, rotation);
+}
+
+size_t WorldAnimations::MovingParts() const {
+    size_t moving = 0;
+    Mat4 unused;
+    for (const WorldAnimationTree& tree : trees_)
+        for (const WorldAnimationPart& part : tree.parts)
+            if (part.frames > 1 || part.baked.size() > 1 || PartSpin(part, 1.0, unused)) ++moving;
+    return moving;
 }
 
 void WorldAnimations::SetExtraPlacements(std::vector<WorldAnimationPlacement> extra) {
@@ -512,7 +595,14 @@ void WorldAnimations::Pose(const WorldAnimationPlacement& placement, double seco
                 k %= n;
             }
             out[i] = part.baked[(size_t)k];
+            Mat4 spin;
+            if (PartSpin(part, seconds * placement.speed, spin)) out[i] = spin * out[i];
             continue;
+        }
+        if (part.frames == 0) {
+            // NFS World: the pose at rest, turned by its spin (0x74FCE0: rotation * pose).
+            Mat4 spin;
+            if (PartSpin(part, seconds * placement.speed, spin)) local = spin * local;
         }
         if (part.frames > 0) {
             const double frame = std::min(t * part.fps, (double)(part.frames - 1));

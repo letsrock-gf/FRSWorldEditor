@@ -296,6 +296,23 @@ void World::ReadTextureAnimations(const Chunk& container) {
     }
 }
 
+// nfsw.exe 0x74A330 hands the frames round as a ring: frame k's texture slot
+// shows frame (now + k), so a material may name any frame, not only the first.
+void World::AddTextureAnimation(const TexturePack::Animation& source) {
+    for (size_t k = 0; k < source.frames.size(); ++k) {
+        TextureAnimation animation;
+        animation.name = source.name;
+        animation.fps = source.fps;
+        animation.frames.reserve(source.frames.size());
+        for (size_t j = 0; j < source.frames.size(); ++j)
+            animation.frames.push_back(source.frames[(k + j) % source.frames.size()]);
+        if (k == 0)
+            LOG_INFO("texture animation %s: %zu frames at %.0f/s", animation.name.c_str(), animation.frames.size(),
+                     animation.fps);
+        textureAnimations_[source.frames[k]] = std::move(animation);
+    }
+}
+
 std::string World::RaceBarrierGroupName(u8 group) const {
     if (group == 0) return "NONE";
     if (group < raceGroups_.size()) return raceGroups_[group];
@@ -626,8 +643,10 @@ const LoadedSection* World::LoadSection(const Section& section) {
             }
         } else if (chunk.id == kChunkTexturePack) {
             auto pack = std::make_unique<TexturePack>();
-            if (pack->Parse(chunk))
+            if (pack->Parse(chunk)) {
+                for (const TexturePack::Animation& animation : pack->Animations()) AddTextureAnimation(animation);
                 loadedSection->texturePacks.push_back(std::move(pack));
+            }
         } else if (chunk.id == 0xB0300100u) {
             ReadTextureAnimations(chunk);
         } else if (chunk.id == kChunkWorldStreamMips) {
@@ -811,9 +830,10 @@ void World::LoadAllSections(void (*progress)(size_t, size_t, void*), void* userD
         size_t baked = 0;
         for (const WorldAnimationTree& tree : objectAnimations_.Trees())
             for (const WorldAnimationPart& part : tree.parts) baked += !part.baked.empty();
-        LOG_INFO("NFS World animations: %zu trees, %zu placements, %zu parts with frames; visibility: %zu zones",
+        LOG_INFO("NFS World animations: %zu trees, %zu placements, %zu parts with frames, %zu parts moving; "
+                 "%zu texture animations; visibility: %zu zones",
                  objectAnimations_.Trees().size(), objectAnimations_.Placements().size(), baked,
-                 preculler_.ZoneCount());
+                 objectAnimations_.MovingParts(), textureAnimations_.size(), preculler_.ZoneCount());
     }
 
     // Underground 1's scenery names no models: name each after the model it

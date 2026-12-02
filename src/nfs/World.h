@@ -420,6 +420,12 @@ private:
     std::unordered_map<u32, TextureAnimation> textureAnimations_;
     WorldAnimations objectAnimations_;
     void ReadTextureAnimations(const Chunk& chunk);
+public:
+    // An NFS World texture animation (TexturePack::Animations), and one the
+    // editor is about to write (io/WorldTexture.h): every frame's hash shows
+    // the ring from that frame on.
+    void AddTextureAnimation(const TexturePack::Animation& animation);
+private:
     void ReadRaceBarrierGroups();
 
     std::wstring overlayFolder_;

@@ -1044,6 +1044,53 @@ void MeshTools::Tick(float deltaSeconds) {
                     }
         for (const auto& [name, textures] : waterModels)
             LOG_INFO("anim report: model %s uses %s", name.c_str(), textures.c_str());
+
+        // Where to look: one placement of a model drawing each moving texture (a texture animation's
+        // frame, or a texture that scrolls), in game coordinates, for screenshots a few seconds apart.
+        std::map<u32, std::string> moving;
+        for (const auto& section : world->Loaded())
+            for (const auto& pack : section->texturePacks)
+                for (const nfs::Texture& t : pack->Textures())
+                    if (t.scrollType != 0 || world->TextureAnimations().count(t.hash))
+                        moving.emplace(t.hash, t.name + (t.scrollType ? " scroll" : " frames"));
+        std::set<u32> told;
+        // A camera that faces the model's flattest side from 2.5 times its size (signs are flat).
+        const auto tell = [&](const nfs::SolidObject* model, const Mat4& m) {
+            if (!model) return;
+            for (u32 hash : model->textureHashes) {
+                const auto found = moving.find(hash);
+                if (found == moving.end() || !told.insert(hash).second) continue;
+                const Aabb box = model->bounds.Valid() ? Transform(model->bounds, m) : Aabb{};
+                const Vec3 c = box.Valid() ? (box.min + box.max) * 0.5f : Vec3{ m.m[3][0], m.m[3][1], m.m[3][2] };
+                const Vec3 size = box.Valid() ? box.max - box.min : Vec3{ 10.0f, 10.0f, 10.0f };
+                const float reach = std::clamp(std::max({ size.x, size.y, size.z }) * 2.5f, 15.0f, 120.0f);
+                const bool alongX = size.x < size.y;
+                const Vec3 eye = c + (alongX ? Vec3{ -reach, 0.0f, reach * 0.2f } : Vec3{ 0.0f, -reach, reach * 0.2f });
+                LOG_INFO("anim report: moving texture %08X %s on %s at %.1f %.1f %.1f view %.1f,%.1f,%.1f,%.0f,%.0f",
+                         hash, found->second.c_str(), model->name.c_str(), c.x, c.y, c.z, eye.x, eye.y, eye.z,
+                         alongX ? 0.0f : 90.0f, -11.0f);
+            }
+        };
+        for (const auto& section : world->Loaded()) {
+            for (const nfs::SceneryInstance& instance : section->scenery.instances)
+                tell(world->FindModel(section->scenery.ModelHash(instance)), instance.transform);
+            for (const auto& user : section->placements)   // the editor's own (an imported map's models)
+                tell(world->FindModel(user.instance.modelHash), user.instance.transform);
+        }
+        LOG_INFO("anim report: %zu moving textures, %zu of them placed", moving.size(), told.size());
+        const nfs::WorldAnimations& animations = world->ObjectAnimations();
+        std::vector<Mat4> pose;
+        for (const nfs::WorldAnimationPlacement& placement : animations.Placements()) {
+            animations.Pose(placement, 0.0, pose);
+            const auto& parts = animations.Trees()[placement.tree].parts;
+            for (size_t i = 0; i < parts.size() && i < pose.size(); ++i) {
+                const nfs::SolidObject* model = parts[i].model ? world->FindModel(parts[i].model) : nullptr;
+                LOG_INFO("anim report: object %s section %d spin %d %d %d swing %d frames %zu at %.1f %.1f %.1f",
+                         model ? model->name.c_str() : "?", placement.section, parts[i].spin[0], parts[i].spin[1],
+                         parts[i].spin[2], parts[i].swing, parts[i].baked.size(), pose[i].m[3][0], pose[i].m[3][1],
+                         pose[i].m[3][2]);
+            }
+        }
     }
 
 }

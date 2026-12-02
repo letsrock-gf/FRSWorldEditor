@@ -5,6 +5,7 @@
 #include "nfs/ChunkReader.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nfs {
@@ -39,7 +40,21 @@ struct WorldAnimationPart {
     // 0x74FCE0 / 0x74F520).
     std::vector<Mat4> baked;
     bool pingPong = false;
+
+    // NFS World spins (entity +0x5C/+0x5E/+0x60 rate per axis, +0x6C swing in
+    // degrees): a part with frames or without turns about its own x, y and z
+    // on top of its pose. Flag 2 (+0x46) takes them from the library tree
+    // (section 25002) whose root hash is one of `libraryKeys` (+0x48, +0x4C).
+    i16  spin[3] = { 0, 0, 0 };
+    i16  swing = 0;
+    u8   flags = 0;
+    u32  libraryKeys[2] = { 0, 0 };
 };
+
+// The spin of one NFS World part, as nfsw.exe sets it up (0x7503B0, 0x74F090)
+// and steps it (0x74FCE0 -> 0x74EF90, 0x74F160): the rotation that goes in
+// front of the part's pose at `seconds`, or false when the part keeps still.
+bool WorldSpin(const i16 spin[3], i16 swing, double seconds, Mat4& rotation);
 
 struct WorldAnimationTree {
     u32 hash = 0;
@@ -59,7 +74,7 @@ class WorldAnimations {
 public:
     // Reads every animated tree of a region's layout file.
     void Parse(ByteSpan layout);
-    void Clear() { trees_.clear(); placements_.clear(); shipped_ = 0; }
+    void Clear() { trees_.clear(); placements_.clear(); shipped_ = 0; library_.clear(); }
 
     // NFS World keeps its moving scenery in the section files instead: the
     // section's top-level chunks, in file order. Adds its trees and one
@@ -77,10 +92,20 @@ public:
     // World matrices of a placement's parts at `seconds` (looping).
     void Pose(const WorldAnimationPlacement& placement, double seconds, std::vector<Mat4>& out) const;
 
+    // Parts that move at all: frames, or a spin (their library's, for flag 2).
+    size_t MovingParts() const;
+
 private:
+    bool PartSpin(const WorldAnimationPart& part, double seconds, Mat4& rotation) const;
     std::vector<WorldAnimationTree>      trees_;
     std::vector<WorldAnimationPlacement> placements_;
     size_t shipped_ = 0;   // the region's own, before any extra ones
+
+    // NFS World's library (section 25002): the spin of each tree's first
+    // entity, by its hash (+0x40). Sections may load before the library, so
+    // parts look theirs up when posed.
+    struct LibrarySpin { i16 spin[3] = { 0, 0, 0 }; i16 swing = 0; };
+    std::unordered_map<u32, LibrarySpin> library_;
 };
 
 } // namespace nfs
