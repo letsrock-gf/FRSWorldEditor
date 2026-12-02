@@ -70,6 +70,13 @@ along the road, else at a new node that splits the segment (de Casteljau; the fi
 two segments that takes a third ends its road there: the far side becomes a new RNrd (the path search counts on a road
 being one chain between junctions). An end that meets a dead end of the game's extends that road instead.
 
+In the game, 2 Dec 2026 (`tools/nfsw/test_roadgraph_live.ps1`: bake on the game's own files with a test road beside
+a road of the game's, files put back after): 22 segments, 23 nodes and 11 roads appended, 2 ends joined (one shipped
+segment and its road split). The game bound the tables (0xD11FBC / 0xD11FC0 / 0xD11FC8), its last node, segment and
+road records were the file's, the new segment had gained flag 0x0002 (the load pass 0x7EBB00 went over it), and the
+game ran 90 s in the world and the safehouse without a crash. **[V]** Not seen yet: a traffic car or a GPS route on
+a new segment (nobody drove there).
+
 Not written or not known: "Traffic: no" with "GPS: yes" (no flag tells them apart), a road shifted off its line,
 speed limits, traffic lights. Whether traffic spawns on new segments is not proven (see the fields file).
 
