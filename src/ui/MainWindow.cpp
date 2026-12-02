@@ -1454,7 +1454,7 @@ void MainWindow::OnCommand(int id, int notification, HWND control) {
         case ID_OBJECT_PASTE:      PasteClipboard(); break;
         case ID_OBJECT_SAVE:       SavePlacements(); break;
         case ID_OBJECT_GRAB:
-            viewport_.BeginTransform(Viewport::TransformMode::Move);
+            ::SendMessageW(window_, WM_COMMAND, ID_GIZMO_MOVE, 0);
             break;
         case ID_OBJECT_ROTATE:
             viewport_.BeginTransform(Viewport::TransformMode::Rotate);
