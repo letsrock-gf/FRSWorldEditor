@@ -505,7 +505,36 @@ void Viewport::Tick(float deltaSeconds) {
         u32 section = 0;
         int placement = -1;
         Mat4 transform;
-        const bool show = GizmoTarget(section, placement, transform);
+        bool show = GizmoTarget(section, placement, transform);
+        // While G moves things the gizmo stays drawn, following them: GizmoTarget refuses during a
+        // transform (so it cannot be grabbed), but the user still wants to see where the move is.
+        if (!show && transform_ == TransformMode::Move) {
+            if (movingPoint_) {
+                transform = AxisRotation({ 0.0f, 0.0f, 1.0f }, Radians(pointHeadingNow_));
+                transform.m[3][0] = pointNow_.x;
+                transform.m[3][1] = pointNow_.y;
+                transform.m[3][2] = pointNow_.z;
+                show = true;
+            } else {
+                Vec3 sum{};
+                size_t found = 0;
+                Mat4 current = Mat4::Identity();
+                for (const Moving& one : moving_) {
+                    if (!MovableTransform(one.section, one.placement, current)) continue;
+                    sum += Vec3{ current.m[3][0], current.m[3][1], current.m[3][2] };
+                    ++found;
+                }
+                if (found > 0) {
+                    // One object keeps its own axes; several get world axes at their centre.
+                    transform = found == 1 ? current : Mat4::Identity();
+                    const Vec3 centre = sum * (1.0f / (float)found);
+                    transform.m[3][0] = centre.x;
+                    transform.m[3][1] = centre.y;
+                    transform.m[3][2] = centre.z;
+                    show = true;
+                }
+            }
+        }
         renderer_.SetGizmo(show, gizmoMode_, { transform.m[3][0], transform.m[3][1], transform.m[3][2] },
                            gizmoActive_ != kGizmoNone ? gizmoActive_ : gizmoHot_, transform);
     }
