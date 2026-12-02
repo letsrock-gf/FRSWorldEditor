@@ -32,11 +32,20 @@ void ForEachPlaced(const nfs::World& world, const Aabb& area, Visit visit) {
             if (const nfs::SolidObject* model = world.FindModel(section->scenery.ModelHash(instance)))
                 visit(*model, instance.transform);
         }
+        // The editor's placements: a map imported into the game is drawn by nothing else, and neither is an
+        // object placed by hand; without them the light round such a place was measured from nothing.
+        for (const auto& user : section->placements) {
+            const nfs::PlacedInstance& placed = user.instance;
+            if (!Overlaps(placed.WorldBounds(), area)) continue;
+            if (const nfs::SolidObject* model = world.FindModel(placed.modelHash)) visit(*model, placed.transform);
+        }
         if (world.IsLibrary(*section)) continue;
-        for (const nfs::SolidList& list : section->solidLists)
+        for (const nfs::SolidList& list : section->solidLists) {
+            if (list.path == "frs-new") continue;   // a model new to the map stands only where its placements put it
             for (const nfs::SolidObject& model : list.objects)
                 if (model.bounds.Valid() && Overlaps(Transform(model.bounds, model.transform), area))
                     visit(model, model.transform);
+        }
     }
 }
 

@@ -1279,11 +1279,12 @@ public:
         ground_.Load(GroundPath());
         LoadFitted();
         CollectGroundModels(*world);
+        // The texture choices and the shipped colours before the game light that reads them.
+        CollectTextureChoices(*world);
+        LoadNativeOriginals();
         SetGameLight(*world);
         groundFieldRevision_ = 0;
         meshRevision_ = 0;
-        CollectTextureChoices(*world);
-        LoadNativeOriginals();
         lampOffsets_ = flares::LampOffsets(*world);
         if (!demoDone_ && std::getenv("FRS_CITY_DEMO")) {
             demoDone_ = true;
@@ -3598,6 +3599,20 @@ private:
         std::vector<roads::MeshPiece> pieces = network_.BuildMesh(&poles_);
         for (roads::MeshPiece& piece : pieces) TurnWorldWallUvs(piece);
         PreviewFlares();
+        // FRS_DIAGNOSTICS: how much of each road found the game's baked ground light under it (the rest is lit
+        // from the night ambient and the game's lamps), to tell a light that is missing from one that is drowned.
+        if (std::getenv("FRS_DIAGNOSTICS"))
+            for (const roads::MeshPiece& piece : pieces) {
+                size_t total = 0, sampled = 0;
+                for (const roads::MeshGroup& group : piece.groups)
+                    for (const roads::MeshVertex& v : group.vertices) {
+                        u32 colour = 0;
+                        ++total;
+                        sampled += GameLightAt(v.position, colour);
+                    }
+                if (total) LOG_INFO("roads: light: %s: %zu of %zu vertices over the game's baked ground light",
+                                    piece.name.c_str(), sampled, total);
+            }
         for (const roads::MeshPiece& piece : pieces) {
             for (const roads::MeshGroup& group : piece.groups) {
                 if (group.vertices.empty() || group.vertices.size() > 65535) continue;
@@ -3837,6 +3852,24 @@ private:
     std::wstring PoleRecordPath() const {
         const std::wstring region = app_.World() ? app_.World()->Region() : L"";
         return app_.ModelsFolder() + L"\\roads-" + region + L"-poles.txt";
+    }
+    // The street lights the last bake placed, as PoleRecordPath lists them.
+    struct RecordedPole { u32 hash; Vec3 at; };
+    std::vector<RecordedPole> ReadPoleRecord() const {
+        std::vector<RecordedPole> out;
+        std::ifstream in(PoleRecordPath(), std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream fields(line);
+            std::string hash;
+            RecordedPole r{};
+            fields >> hash >> r.at.x >> r.at.y >> r.at.z;
+            if (!fields) continue;
+            r.hash = (u32)std::strtoul(hash.c_str(), nullptr, 16);
+            out.push_back(r);
+        }
+        return out;
     }
     bool BakePoles(const std::vector<roads::Pole>& poles, size_t& added, size_t& removed);
 
@@ -5272,30 +5305,34 @@ private:
         struct Target { const nfs::SolidObject* model; Mat4 transform; };
         std::map<u32, std::vector<Target>> targets;
         std::map<u32, int> uses;
-        for (const auto& section : world->Loaded()) {
-            if (!section) continue;
-            const nfs::Scenery& scenery = section->scenery;
-            for (const nfs::SceneryInstance& instance : scenery.instances) {
-                const u32 hash = scenery.ModelHash(instance);
-                ++uses[hash];
-                if (lights.empty()) continue;
-                const Aabb& b = instance.worldBounds;
-                for (const roads::Light& light : lights) {
-                    const Vec3 lamp = light.Lamp();
-                    const float r = light.radius;
-                    if (lamp.x + r < b.min.x || lamp.x - r > b.max.x || lamp.y + r < b.min.y || lamp.y - r > b.max.y ||
-                        lamp.z + r < b.min.z || lamp.z - r > b.max.z)
-                        continue;
-                    const nfs::SolidObject* model = world->FindModel(hash);
-                    if (model && !roads::IsBakedRoadModel(model->name) && !model->vertices.empty())
-                        targets[hash].push_back({ model, instance.transform });
-                    break;
-                }
+        // Every drawn copy, the placements too: every object placed by hand, which the shipped scenery alone
+        // left unlit.
+        ForEachDrawn(*world, [&](u32 hash, const Mat4& transform, const Aabb& b, size_t, int) {
+            ++uses[hash];
+            if (lights.empty()) return;
+            for (const roads::Light& light : lights) {
+                const Vec3 lamp = light.Lamp();
+                const float r = light.radius;
+                if (lamp.x + r < b.min.x || lamp.x - r > b.max.x || lamp.y + r < b.min.y || lamp.y - r > b.max.y ||
+                    lamp.z + r < b.min.z || lamp.z - r > b.max.z)
+                    continue;
+                const nfs::SolidObject* model = world->FindModel(hash);
+                if (model && !roads::IsBakedRoadModel(model->name) && !model->vertices.empty())
+                    targets[hash].push_back({ model, transform });
+                break;
             }
-        }
+        });
         std::set<u32> now;
+        size_t shared = 0;
+        static const bool diagnostics = std::getenv("FRS_DIAGNOSTICS") != nullptr;
         for (const auto& [hash, list] : targets) {
-            if (uses[hash] > 1 && !lightShared_) continue;
+            if (diagnostics) {
+                const Vec3 at = list.front().transform.TransformPoint(Vec3{});
+                LOG_INFO("lights: model %08X (%s) at (%.0f, %.0f) drawn %d times%s", hash,
+                         list.front().model->name.c_str(), at.x, at.y, uses[hash],
+                         uses[hash] > 1 && !lightShared_ ? ": left alone" : "");
+            }
+            if (uses[hash] > 1 && !lightShared_) { ++shared; continue; }
             const nfs::SolidObject& model = *list.front().model;
             auto found = nativeOriginal_.find(hash);
             if (found == nativeOriginal_.end()) {
@@ -5335,6 +5372,9 @@ private:
             if (!now.count(hash))
                 if (const auto found = nativeOriginal_.find(hash); found != nativeOriginal_.end())
                     WriteModelColours(*world, hash, found->second);
+        if (!lights.empty() || !nativeLit_.empty())
+            LOG_INFO("lights: %zu of the game's models in reach of the lights, %zu lit, %zu left alone as drawn in "
+                     "several places", targets.size(), now.size(), shared);
         nativeLit_ = std::move(now);
     }
 
@@ -5391,22 +5431,21 @@ private:
         for (u32 hash : write) {
             const nfs::SolidObject* model = world->FindModel(hash);
             if (!model) continue;
+            // One copy stands for the model (its colours are the model's): a shipped instance or a placement.
             bool found = false;
-            for (const auto& section : world->Loaded()) {
-                if (!section || found) continue;
-                for (const nfs::SceneryInstance& instance : section->scenery.instances)
-                    if (section->scenery.ModelHash(instance) == hash) {
-                        PickResult picked;
-                        picked.object = model;
-                        picked.transform = instance.transform;
-                        picked.worldBounds = instance.worldBounds;
-                        picked.fromInstance = true;
-                        if (section->info) picked.sectionName = section->info->name;
-                        picks.push_back(picked);
-                        found = true;
-                        break;
-                    }
-            }
+            ForEachDrawn(*world, [&](u32 drawn, const Mat4& transform, const Aabb& bounds, size_t s, int placement) {
+                if (found || drawn != hash) return;
+                PickResult picked;
+                picked.object = model;
+                picked.transform = transform;
+                picked.worldBounds = bounds;
+                picked.fromInstance = true;
+                picked.loadedSection = (u32)s;
+                picked.placement = placement;
+                if (const nfs::Section* info = world->Loaded()[s]->info) picked.sectionName = info->name;
+                picks.push_back(picked);
+                found = true;
+            });
         }
         // The shipped colours of what stays lit, for the next bake.
         {
@@ -7180,6 +7219,23 @@ private:
     static constexpr float kLightCell = 8.0f;
     static long long LightKey(int x, int y) { return ((long long)x << 32) ^ (long long)(u32)y; }
 
+    // Every drawn copy of a model: the shipped scenery and the placements made in the editor, which hold every
+    // object placed by hand. `visit(hash, transform, worldBounds, section, placement)`
+    // with `placement` -1 for a shipped instance.
+    template <typename Visit>
+    static void ForEachDrawn(const nfs::World& world, Visit visit) {
+        for (size_t s = 0; s < world.Loaded().size(); ++s) {
+            const auto& loaded = world.Loaded()[s];
+            if (!loaded) continue;
+            for (const nfs::SceneryInstance& instance : loaded->scenery.instances)
+                visit(loaded->scenery.ModelHash(instance), instance.transform, instance.worldBounds, s, -1);
+            for (size_t p = 0; p < loaded->placements.size(); ++p) {
+                const nfs::PlacedInstance& placed = loaded->placements[p].instance;
+                visit(placed.modelHash, placed.transform, placed.WorldBounds(), s, (int)p);
+            }
+        }
+    }
+
     void BuildLightGrid() const {
         lightGrid_.clear();
         for (u32 m = 0; m < groundModels_.size(); ++m) {
@@ -7210,8 +7266,8 @@ private:
         for (const TriangleRef& ref : cell->second) {
             if (ref.model >= groundModels_.size()) continue;
             const GroundModel& g = groundModels_[ref.model];
-            const auto& indices = g.model->indices;
-            const u32 ia = indices[ref.first], ib = indices[ref.first + 1], ic = indices[ref.first + 2];
+            const nfs::SolidObject* model = g.model;
+            const u32 ia = model->indices[ref.first], ib = model->indices[ref.first + 1], ic = model->indices[ref.first + 2];
             const Vec3& a = g.world[ia];
             const Vec3& b = g.world[ib];
             const Vec3& c = g.world[ic];
@@ -7225,7 +7281,12 @@ private:
             const float gap = std::fabs(z - p.z);
             if (gap > bestGap) continue;
             bestGap = gap;
-            const u32 ca = g.model->vertices[ia].color, cb = g.model->vertices[ib].color, cc = g.model->vertices[ic].color;
+            // A model the editor's own lights have lit (RelightNatives) is read as it shipped: those lights
+            // light the roads themselves, and must not come back through the ground a second time.
+            const auto original = nativeOriginal_.find(model->hash);
+            const bool shipped = original != nativeOriginal_.end() && original->second.size() == model->vertices.size();
+            const auto colourOf = [&](u32 i) { return shipped ? original->second[i] : model->vertices[i].color; };
+            const u32 ca = colourOf(ia), cb = colourOf(ib), cc = colourOf(ic);
             colour = 0;
             for (int shift = 0; shift <= 16; shift += 8) {
                 const float v = ((ca >> shift) & 0xFF) * l1 + ((cb >> shift) & 0xFF) * l2 + ((cc >> shift) & 0xFF) * l3;
@@ -7249,21 +7310,28 @@ private:
             return;
         }
         sources->sample = [this](const Vec3& p, u32& colour) { return GameLightAt(p, colour); };
-        for (const auto& loaded : world.Loaded())
-            for (const nfs::SceneryInstance& instance : loaded->scenery.instances) {
-                const nfs::SolidObject* model = world.FindModel(loaded->scenery.ModelHash(instance));
-                if (!model) continue;
-                const std::string& name = model->name;
-                if (name.find("STREETLIGHT") == std::string::npos && name.find("LAMP") == std::string::npos) continue;
-                roads::Pole lamp;
-                lamp.model = name;
-                lamp.position = { instance.transform.m[3][0], instance.transform.m[3][1], instance.transform.m[3][2] };
-                lamp.lamp = lamp.position + Vec3{ 0.0f, 0.0f, 7.0f };
-                lamp.color = 0xFFD9A0;
-                lamp.radius = 14.0f;
-                lamp.strength = 1.0f;
-                sources->lamps.push_back(lamp);
-            }
+        // Shipped copies and placed ones alike. The street lights the last road bake placed are the network's
+        // own, which light the roads as poles already.
+        const std::vector<RecordedPole> baked = ReadPoleRecord();
+        ForEachDrawn(world, [&](u32 hash, const Mat4& transform, const Aabb&, size_t, int placement) {
+            const nfs::SolidObject* model = world.FindModel(hash);
+            if (!model) return;
+            const std::string& name = model->name;
+            if (name.find("STREETLIGHT") == std::string::npos && name.find("LAMP") == std::string::npos) return;
+            const Vec3 at{ transform.m[3][0], transform.m[3][1], transform.m[3][2] };
+            if (placement >= 0 && std::any_of(baked.begin(), baked.end(), [&](const RecordedPole& r) {
+                    return r.hash == hash && Length(r.at - at) < 0.1f;
+                }))
+                return;
+            roads::Pole lamp;
+            lamp.model = name;
+            lamp.position = at;
+            lamp.lamp = lamp.position + Vec3{ 0.0f, 0.0f, 7.0f };
+            lamp.color = 0xFFD9A0;
+            lamp.radius = 14.0f;
+            lamp.strength = 1.0f;
+            sources->lamps.push_back(lamp);
+        });
         LOG_INFO("roads: lit by the game's baked ground light, and %zu of its street lights where there is no "
                  "ground of its under them", sources->lamps.size());
         network_.SetLightSources(sources);
@@ -9870,22 +9938,7 @@ bool RoadsExtension::BakePoles(const std::vector<roads::Pole>& poles, size_t& ad
     nfs::World* world = app_.World();
     if (!world) return false;
 
-    struct Recorded { u32 hash; Vec3 at; };
-    std::vector<Recorded> old;
-    {
-        std::ifstream in(PoleRecordPath(), std::ios::binary);
-        std::string line;
-        while (std::getline(in, line)) {
-            if (line.empty() || line[0] == '#') continue;
-            std::istringstream fields(line);
-            std::string hash;
-            Recorded r{};
-            fields >> hash >> r.at.x >> r.at.y >> r.at.z;
-            if (!fields) continue;
-            r.hash = (u32)std::strtoul(hash.c_str(), nullptr, 16);
-            old.push_back(r);
-        }
-    }
+    const std::vector<RecordedPole> old = ReadPoleRecord();
     bool changed = false;
     for (size_t s = 0; s < world->Loaded().size() && !old.empty(); ++s) {
         nfs::LoadedSection* section = world->MutableLoaded(s);
@@ -9896,7 +9949,7 @@ bool RoadsExtension::BakePoles(const std::vector<roads::Pole>& poles, size_t& ad
                                   [&](const nfs::LoadedSection::UserPlacement& placement) {
                                       const Mat4& t = placement.instance.transform;
                                       const Vec3 at{ t.m[3][0], t.m[3][1], t.m[3][2] };
-                                      return std::any_of(old.begin(), old.end(), [&](const Recorded& r) {
+                                      return std::any_of(old.begin(), old.end(), [&](const RecordedPole& r) {
                                           return r.hash == placement.instance.modelHash && Length(r.at - at) < 0.1f;
                                       });
                                   }),
@@ -10817,8 +10870,10 @@ void RoadsExtension::Bake() {
     // collision go into the map's own files through the edit list and one
     // Save at the end (io/WorldWrite.h). Its traffic and GPS graph is not the
     // ROUTES<region>\RoutesFreeRoam.bin Underground 2 reads (NFS World ships no
-    // such folder) and is not written; nor are the lights and flares, whose
-    // writers are Underground 2's.
+    // such folder) and is not written; nor are the street-light flares: NFS
+    // World ships no flare pack (0x80135100) in any section, though nfsw.exe
+    // still loads one (0x7aba20), and whether it draws them is not known. The
+    // light of the hand-placed lights on the game's own objects is written.
     const bool worldGame = nfs::IsWorld();
     std::wstring routes;
     if (worldGame) {
@@ -11057,6 +11112,11 @@ void RoadsExtension::Bake() {
     if (worldGame) {
         widened = WidenZones();
         if (widened) routes += Fmt(L"; %zu streaming zone(s) widened along the road", widened);
+        // The game's own objects the lights placed by hand reach, as the preview lights them: staged as mesh
+        // edits, written by the save below (until now only Underground 2's bake wrote them, so a hand-placed
+        // light lit the editor's view of a building and never the game's).
+        progress.Step(L"Lighting the game's own objects...");
+        WriteNativeLights();
         // The import staged the models; everything the bake staged is
         // written now, in one save.
         progress.Step(L"Writing the roads, their collision and street furniture into the game's files...");
