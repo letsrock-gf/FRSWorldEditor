@@ -42,13 +42,16 @@ void ModuleRange(const wchar_t* name, DWORD64& base, DWORD64& end) {
 // a lock the stopped thread could be holding (the heap's above all), so the
 // frames are only unwound; their names are looked up after it runs again.
 Stack Sample() {
-    Stack stack;
-    if (::SuspendThread(g_thread) == (DWORD)-1) return stack;
+    // A vector growing here would wait for ever on the heap's lock when the stopped
+    // thread holds it (the editor hung that way in a bake, 2 Dec 2026).
+    DWORD64 frames[kFrames];
+    int count = 0;
+    if (::SuspendThread(g_thread) == (DWORD)-1) return {};
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     if (::GetThreadContext(g_thread, &context)) {
         for (int i = 0; i < kFrames && context.Rip; ++i) {
-            stack.push_back(context.Rip);
+            frames[count++] = context.Rip;
             DWORD64 image = 0;
             const PRUNTIME_FUNCTION function = ::RtlLookupFunctionEntry(context.Rip, &image, nullptr);
             if (!function) {
@@ -65,7 +68,7 @@ Stack Sample() {
         }
     }
     ::ResumeThread(g_thread);
-    return stack;
+    return Stack(frames, frames + count);
 }
 
 std::string Name(DWORD64 address) {
