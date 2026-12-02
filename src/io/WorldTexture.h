@@ -57,6 +57,24 @@ u32 NewTextureHost(u32 hash);
 void SetNewTextureSide(u32 hash, u32 side);
 u32 NewTextureSide(u32 hash);
 
+// How a new texture scrolls (edit list XS line), in the header's own units: type 0 none, 1 smooth, 2 in steps;
+// step in 1/256 s; speeds in 1/4096 of the texture per second (nfsw.exe 0x62BBD0 / 0x7493F0). A texture the
+// editor makes never takes its `like`'s scroll: a still donor's look is what it copies, and a scrolling one made
+// lit windows run up and down (24/11). Copied game textures keep their own header.
+struct TextureScroll { u8 type = 0; i16 step = 0, s = 0, t = 0; };
+void SetNewTextureScroll(nfs::World& world, u32 hash, const TextureScroll& scroll);
+TextureScroll NewTextureScroll(u32 hash);
+
+// A texture animation for new textures (edit list XA line): its frames cycle at `fps` (nfsw.exe 0x74A330). It is
+// written into the pack that hosts the frames, which must all be in that one pack (0x74A240 looks them up there);
+// frames no model draws with are written too. Shown in the view at once.
+void AddNewTextureAnimation(nfs::World& world, const std::string& name, u8 fps, const std::vector<u32>& frames);
+// Adds to `inUse` the other frames of every animation one of whose frames is in it (the game swaps them in, so
+// no material names them, and they must be written and listed all the same).
+void AddAnimationFrames(const nfs::World& world, std::vector<u32>& inUse);
+// The XS and XA lines of the edit list for the new textures in `inUse`, after their X lines.
+std::string TextureMotionLines(const std::vector<u32>& inUse);
+
 // io::EncodeForSlot with the result kept in textures.cache beside the kept images, by image, size, format and
 // levels (and `alphaOf`, the texture whose alpha `alphaFrom` is): an image not written since is not encoded again.
 bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, u32 mips, std::vector<u8>& pixels,

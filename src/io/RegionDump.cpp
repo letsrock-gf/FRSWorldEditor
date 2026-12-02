@@ -253,6 +253,43 @@ bool DumpRegion(const nfs::World& world, const std::wstring& folder) {
         std::fclose(out);
     }
 
+    // What moves: texture animations (each frame's image too, which no model names) and the scroll of every
+    // dumped texture, in the source game's units (seconds, textures per second), for the converter to write in
+    // the target's (io/WorldTexture.h TextureScroll).
+    size_t animations = 0, scrolls = 0;
+    if (FILE* out = OpenText(folder + L"\\motion.txt", buffer)) {
+        std::set<u32> written;
+        for (const auto& [key, animation] : world.TextureAnimations()) {
+            if (animation.frames.empty() || animation.frames.front() != key) continue;   // one line per animation
+            std::fprintf(out, "A %s %.0f", Token(animation.name).c_str(), animation.fps);
+            for (u32 frame : animation.frames) std::fprintf(out, " %08X", frame);
+            std::fprintf(out, "\n");
+            ++animations;
+            for (u32 frame : animation.frames) {
+                if (textures.count(frame) || !written.insert(frame).second) continue;
+                const nfs::Texture* texture = world.FindTexture(frame);
+                if (!texture) texture = world.FindDisplayTexture(frame);
+                std::vector<u32> pixels;
+                u32 width = 0, height = 0;
+                wchar_t name[40];
+                ::swprintf_s(name, L"\\textures\\%08X.tga", frame);
+                if (texture && nfs::DecodeTexture(*texture, 0, pixels, width, height))
+                    WriteTga(folder + name, pixels, width, height);
+                else
+                    LOG_WARN("region dump: animation frame %08X could not be decoded", frame);
+            }
+        }
+        for (u32 hash : textures) {
+            const nfs::Texture* texture = world.FindTexture(hash);
+            if (!texture || texture->scrollType == 0) continue;
+            std::fprintf(out, "S %08X %s %u %.6g %.6g %.6g\n", hash, Token(texture->name).c_str(), texture->scrollType,
+                         texture->scrollStep, texture->scrollS, texture->scrollT);
+            ++scrolls;
+        }
+        std::fclose(out);
+    }
+    LOG_INFO("region dump: %zu texture animations, %zu scrolling textures -> motion.txt", animations, scrolls);
+
     // Collision, every pack of every section, corners as stored (game axes).
     size_t polygons = 0;
     if (FILE* out = OpenText(folder + L"\\collision.txt", buffer)) {

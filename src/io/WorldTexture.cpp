@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <windows.h>
 
@@ -369,6 +370,91 @@ void SetNewTextureSide(u32 hash, u32 side) {
 u32 NewTextureSide(u32 hash) {
     const auto given = GivenSides().find(hash);
     return given == GivenSides().end() ? 0u : given->second;
+}
+
+// ponytail: beside GivenHosts for the same reason (nfs/World.h untouched).
+static std::unordered_map<u32, TextureScroll>& GivenScrolls() {
+    static std::unordered_map<u32, TextureScroll> scrolls;
+    return scrolls;
+}
+
+struct GivenAnimation { std::string name; u8 fps = 0; std::vector<u32> frames; };
+static std::vector<GivenAnimation>& GivenAnimations() {
+    static std::vector<GivenAnimation> animations;
+    return animations;
+}
+
+// The view's copy of a texture takes the scroll the save will write.
+static void ShowScroll(nfs::Texture& shown, const TextureScroll& scroll) {
+    shown.scrollType = scroll.type;
+    shown.scrollStep = scroll.step / 256.0f;
+    shown.scrollS = scroll.s / 4096.0f;
+    shown.scrollT = scroll.t / 4096.0f;
+    if (shown.scrollType > 2 || (shown.scrollS == 0.0f && shown.scrollT == 0.0f)) shown.scrollType = 0;
+    if (!(shown.scrollStep > 0.0f)) shown.scrollStep = 1.0f;
+}
+
+void SetNewTextureScroll(nfs::World& world, u32 hash, const TextureScroll& scroll) {
+    GivenScrolls()[hash] = scroll;
+    for (size_t i = 0; i < world.Loaded().size(); ++i)
+        if (nfs::LoadedSection* section = world.MutableLoaded(i))
+            for (auto& pack : section->texturePacks)
+                for (nfs::Texture& texture : pack->MutableTextures())
+                    if (texture.hash == hash && NewTextureOf(world, hash)) ShowScroll(texture, scroll);
+}
+
+TextureScroll NewTextureScroll(u32 hash) {
+    const auto given = GivenScrolls().find(hash);
+    return given == GivenScrolls().end() ? TextureScroll{} : given->second;
+}
+
+void AddAnimationFrames(const nfs::World& world, std::vector<u32>& inUse) {
+    for (const GivenAnimation& animation : GivenAnimations()) {
+        if (std::none_of(animation.frames.begin(), animation.frames.end(),
+                         [&](u32 f) { return std::find(inUse.begin(), inUse.end(), f) != inUse.end(); }))
+            continue;
+        for (u32 frame : animation.frames)
+            if (NewTextureOf(world, frame) && std::find(inUse.begin(), inUse.end(), frame) == inUse.end())
+                inUse.push_back(frame);
+    }
+}
+
+std::string TextureMotionLines(const std::vector<u32>& inUse) {
+    std::string lines;
+    const auto used = [&](u32 hash) { return std::find(inUse.begin(), inUse.end(), hash) != inUse.end(); };
+    std::unordered_set<u32> told;   // inUse may name a texture twice
+    for (const u32 hash : inUse) {
+        const TextureScroll scroll = NewTextureScroll(hash);
+        if (scroll.type == 0 || !told.insert(hash).second) continue;
+        char line[96];
+        std::snprintf(line, sizeof(line), "XS %08X %u %d %d %d\n", hash, scroll.type, scroll.step, scroll.s, scroll.t);
+        lines += line;
+    }
+    for (const GivenAnimation& animation : GivenAnimations()) {
+        if (!std::all_of(animation.frames.begin(), animation.frames.end(), used)) continue;
+        lines += "XA " + std::to_string(animation.fps) + " " + animation.name;
+        for (u32 frame : animation.frames) {
+            char item[16];
+            std::snprintf(item, sizeof(item), " %08X", frame);
+            lines += item;
+        }
+        lines += "\n";
+    }
+    return lines;
+}
+
+void AddNewTextureAnimation(nfs::World& world, const std::string& name, u8 fps, const std::vector<u32>& frames) {
+    if (frames.size() < 2 || frames.size() > 255 || fps == 0) return;
+    auto& given = GivenAnimations();
+    given.erase(std::remove_if(given.begin(), given.end(), [&](const GivenAnimation& a) { return a.name == name; }),
+                given.end());
+    given.push_back({ name, fps, frames });
+    nfs::TexturePack::Animation shown;
+    shown.name = name;
+    shown.hash = NameHash(name);
+    shown.frames = frames;
+    shown.fps = fps;
+    world.AddTextureAnimation(shown);
 }
 
 std::vector<const nfs::LoadedSection*> TextureHosts(const nfs::World& world, u32 like) {
@@ -763,7 +849,7 @@ bool StageNewWorldTexture(nfs::World& world, const std::string& name, u32 like, 
     shown.mipCount      = (u8)mips;
     shown.format        = alpha ? nfs::TextureFormat::Dxt5 : nfs::TextureFormat::Dxt1;
     shown.fourCc        = fourCc;
-    shown.scrollType    = 0;
+    ShowScroll(shown, NewTextureScroll(hash));   // what the save writes: never the copied texture's scroll
     shown.baseLevelSize = entry->baseBytes;
     shown.pixels        = { entry->pixels.data(), entry->pixels.size() };
     shown.palette       = {};
@@ -910,7 +996,15 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
         WriteVecU32(entry.header, 0x24, texture->height);
         WriteVecU32(entry.header, 0x28, PowerOf(texture->width));
         WriteVecU32(entry.header, 0x2C, PowerOf(texture->height));
-        if (texture->header.empty()) entry.header[0x30] = texture->fourCc == kFourCcDxt5 ? 0x26 : 0x22;   // as every DXT1 / DXT5 shipped
+        if (texture->header.empty()) {
+            entry.header[0x30] = texture->fourCc == kFourCcDxt5 ? 0x26 : 0x22;   // as every DXT1 / DXT5 shipped
+            // The scroll the list gives it, else none (TextureScroll in the header).
+            const TextureScroll scroll = NewTextureScroll(texture->hash);
+            entry.header[0x35] = scroll.type;
+            std::memcpy(entry.header.data() + 0x3C, &scroll.step, 2);
+            std::memcpy(entry.header.data() + 0x3E, &scroll.s, 2);
+            std::memcpy(entry.header.data() + 0x40, &scroll.t, 2);
+        }
         entry.header[0x31] = (u8)texture->mips;
         WriteVecU32(entry.header, 0x4C, stored);
         WriteVecU32(entry.header, 0x50, (u32)offset);
@@ -922,6 +1016,58 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
         ++added;
     }
     std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.hash < b.hash; });
+
+    // Texture animations whose frames are all in this pack now (TexturePack::ReadAnimations has the layout): kept
+    // records of other names, then ours, in 0xB3312000 at the end of the info block, where the shipped ones are.
+    std::vector<u8> animationChunk;
+    size_t animationsWritten = 0;
+    {
+        const auto inPack = [&](u32 hash) {
+            return std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.hash == hash; });
+        };
+        std::vector<const GivenAnimation*> ours;
+        for (const GivenAnimation& animation : GivenAnimations())
+            if (std::all_of(animation.frames.begin(), animation.frames.end(), inPack)) ours.push_back(&animation);
+        if (!ours.empty()) {
+            const auto add32 = [&](u32 value) {
+                const size_t at = animationChunk.size();
+                animationChunk.resize(at + 4);
+                WriteVecU32(animationChunk, at, value);
+            };
+            add32(0xB3312000u);
+            add32(0);
+            if (const Node* old = Find(infoParts, 0xB3312000u))
+                for (const Node& record : Children(bytes, old->begin, old->end)) {
+                    const std::vector<Node> fields = Children(bytes, record.begin, record.end);
+                    const Node* info = Find(fields, 0x33312001u);
+                    std::string name;
+                    if (info && info->end - info->begin >= 0x18)
+                        name.assign((const char*)bytes.data() + info->begin + 8,
+                                    strnlen((const char*)bytes.data() + info->begin + 8, 16));
+                    if (std::any_of(ours.begin(), ours.end(), [&](const GivenAnimation* a) { return a->name == name; }))
+                        continue;
+                    animationChunk.insert(animationChunk.end(), bytes.begin() + (std::ptrdiff_t)record.header,
+                                          bytes.begin() + (std::ptrdiff_t)record.end);
+                }
+            for (const GivenAnimation* animation : ours) {
+                add32(0xB3312004u);
+                add32(8 + 0x2C + 8 + 12 * (u32)animation->frames.size());
+                add32(0x33312001u);
+                add32(0x2C);
+                const size_t info = animationChunk.size();
+                animationChunk.resize(info + 0x2C, 0);
+                std::memcpy(animationChunk.data() + info + 8, animation->name.data(), std::min<size_t>(15, animation->name.size()));
+                WriteVecU32(animationChunk, info + 0x18, NameHash(animation->name));
+                animationChunk[info + 0x1C] = (u8)animation->frames.size();
+                animationChunk[info + 0x1D] = animation->fps;
+                add32(0x33312002u);
+                add32(12 * (u32)animation->frames.size());
+                for (u32 frame : animation->frames) { add32(frame); add32(0); add32(0); }
+                ++animationsWritten;
+            }
+            WriteVecU32(animationChunk, 4, (u32)(animationChunk.size() - 8));
+        }
+    }
 
     // The pack again, chunk by chunk, around the three tables and the pixels.
     std::vector<u8> out;
@@ -939,6 +1085,7 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
         if (part.header == infoNode->header) {
             const size_t info = open(part.id);
             for (const Node& child : infoParts) {
+                if (child.id == 0xB3312000u && !animationChunk.empty()) continue;   // written last, with ours
                 const size_t chunk = open(child.id);
                 if (child.id == nfs::kChunkTpkHashTable) {
                     for (const Entry& e : entries) {
@@ -955,6 +1102,7 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
                 }
                 close(chunk);
             }
+            put(animationChunk.data(), animationChunk.size());
             close(info);
         } else if (part.header == dataNode->header) {
             const size_t data = open(part.id);
@@ -988,8 +1136,8 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
     for (const size_t header : grows) WriteVecU32(out, header + 4, (u32)(ReadU32(out, header + 4) + pad));
     bytes.erase(bytes.begin() + (std::ptrdiff_t)pack.header, bytes.begin() + (std::ptrdiff_t)pack.end);
     bytes.insert(bytes.begin() + (std::ptrdiff_t)pack.header, out.begin(), out.end());
-    LOG_INFO("new textures: %zu written into %s (pack %zu -> %zu bytes)", mine.size(), loaded.info->name.c_str(), oldSize,
-             out.size());
+    LOG_INFO("new textures: %zu written into %s (pack %zu -> %zu bytes), %zu texture animations", mine.size(),
+             loaded.info->name.c_str(), oldSize, out.size(), animationsWritten);
     return true;
 }
 

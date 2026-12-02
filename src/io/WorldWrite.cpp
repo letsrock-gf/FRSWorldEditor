@@ -1271,6 +1271,30 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
             else LOG_WARN("mesh edit %08X from the list not applied: %S", hash, why.c_str());
             continue;
         }
+        if (line[0] == 'X' && line[1] == 'S') {
+            // A new texture's scroll (io/WorldTexture.h TextureScroll): hash, type, step, speed s, speed t.
+            unsigned hash = 0, type = 0;
+            int step = 0, s = 0, t = 0;
+            if (std::sscanf(line, "XS %x %u %d %d %d", &hash, &type, &step, &s, &t) != 5 || type > 2) continue;
+            SetNewTextureScroll(world, hash, { (u8)type, (i16)step, (i16)s, (i16)t });
+            ++applied;
+            continue;
+        }
+        if (line[0] == 'X' && line[1] == 'A') {
+            // A texture animation of new textures: fps, name, then the frames' hashes in order.
+            unsigned fps = 0;
+            char name[64] = {};
+            int consumed = 0;
+            if (std::sscanf(line, "XA %u %63s%n", &fps, name, &consumed) != 2 || fps == 0 || fps > 255) continue;
+            std::vector<u32> frames;
+            unsigned frame = 0;
+            int more = 0;
+            for (const char* at = line + consumed; std::sscanf(at, " %x%n", &frame, &more) == 1; at += more)
+                frames.push_back(frame);
+            AddNewTextureAnimation(world, name, (u8)fps, frames);
+            ++applied;
+            continue;
+        }
         if (line[0] == 'X') {
             // A new texture: its hash, the game texture it copies, its name, its kept image.
             unsigned hash = 0, like = 0, host = 0, side = 0;
@@ -1541,6 +1565,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     StageCarPaintTextures(world);
     const std::vector<u32> carTextures = CarTexturesInUse(world);
     texturesInUse.insert(texturesInUse.end(), carTextures.begin(), carTextures.end());
+    AddAnimationFrames(world, texturesInUse);   // frames no material names, swapped in by the game
     std::unordered_set<const nfs::LoadedSection*> textureHosts;   // that write one of them
     for (const u32 hash : texturesInUse) {
         const nfs::World::NewTexture* texture = NewTextureOf(world, hash);
@@ -1559,6 +1584,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                           texture->name.c_str(), texture->file.c_str());
         list += line;
     }
+    list += TextureMotionLines(texturesInUse);   // their scrolls and animations, after them
     // Edited meshes after the new textures: a model replaced whole may draw with them.
     for (const auto& replacement : world.meshReplacements) {
         const size_t slash = replacement.file.find_last_of(L"\\/");
