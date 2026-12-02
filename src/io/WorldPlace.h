@@ -31,7 +31,14 @@ void SetPropPose(u8* prop, const Mat4& m);
 // (PlacedInstance::physics). The attribute collection of class `smackable`
 // (attributes.bin) sets mass and how it reacts; the collision box is the
 // model's own box (a Bounds collection made for it). A plain rigid body: it is
-// knocked about, not dented or broken.
+// knocked about, not dented or broken. Each collection is a shipped one; the
+// mass in the label is its MASS (own or inherited) in the installed
+// attributes.bin. The heavy two were picked because they run no event
+// sequence and are not held in place (DETACH_FORCE 0): scaffoldpipe is what
+// 60 shipped scaffold and semi-truck pipes use, and heavymetalobject is the
+// parent of the heavy metal kinds (dumpster style hits), used directly as other
+// parent collections are (mediummetalobject, lightmetalobject). New presets go
+// at the end: edit lists store the index.
 struct PhysicsPreset {
     const wchar_t* label;
     u32 collection;   // 0x34027 +0x24
@@ -41,6 +48,8 @@ inline constexpr PhysicsPreset kPhysicsPresets[] = {
     { L"Sign (signpost, 100 kg)", 0x8C582F44u },
     { L"Pop machine (150 kg)", 0x13750F5Fu },
     { L"Vending machine (vend_mach, 25 kg)", 0x0543862Eu },
+    { L"Heavy (scaffoldpipe, 1000 kg)", 0xA29F0FBAu },
+    { L"Very heavy (heavymetalobject, 3000 kg)", 0x6A05DD31u },
 };
 inline constexpr size_t kPhysicsPresetCount = sizeof(kPhysicsPresets) / sizeof(kPhysicsPresets[0]);
 
