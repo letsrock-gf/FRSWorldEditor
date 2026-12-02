@@ -10,9 +10,10 @@
 #  D  the editor started again (the list read back), Roads > Bake again, keep D1
 #  C  Roads > Remove baked roads, keep C2
 # Then verify_roadblender.py reads them (the edited piece stays as edited, the rest is rebuilt as the first bake).
-# Usage: test_roadblender.ps1 -Out <folder> [-Exe <bin folder>] [-Blender <blender.exe>]
+# Usage: test_roadblender.ps1 -Out <folder> [-Exe <bin folder>] [-Blender <blender.exe>] [-LockScript <lock script>]
 param([Parameter(Mandatory = $true)][string]$Out, [string]$Exe = "$(Split-Path (Split-Path $PSScriptRoot))\build\bin\Release",
-      [string]$Blender, [double]$X = 6642, [double]$Y = -1250, [double]$Z = 128.6, [double]$X2 = 6646,
+      [string]$Blender, [string]$LockScript = $env:FRS_GAME_LOCK, [string]$LockOwner = 'blender',
+      [double]$X = 6642, [double]$Y = -1250, [double]$Z = 128.6, [double]$X2 = 6646,
       [double]$Y2 = -1282, [double]$Z2 = 128.1)
 if (Get-Process nfsw -ErrorAction SilentlyContinue) { "nfsw.exe is running: not starting the editor"; return }
 $tools = $PSScriptRoot
@@ -53,7 +54,20 @@ public static class Rbl {
 }
 '@
 function Unlink($path) { if (Test-Path $path) { cmd /c rmdir "$path" | Out-Null } }
+# Before every step the run stops (the editor closed) when the game is running. With -LockScript (or FRS_GAME_LOCK), a
+# script that holds a lock on the game for a while (<script> acquire|release -Owner <name>, exit code 0 when taken),
+# the lock is also taken again before every step, since the run can take longer than such a lock lasts, and the run
+# stops when someone else holds it.
+function Guard {
+    if (Get-Process nfsw -ErrorAction SilentlyContinue) { throw "nfsw.exe started: stopped" }
+    if (-not $LockScript) { return }
+    # Taken again (released, then acquired) so its time starts now; a second "acquire" alone keeps the old time.
+    powershell -File $LockScript release -Owner $LockOwner | Out-Null
+    powershell -File $LockScript acquire -Owner $LockOwner -Purpose 'editor test' -WaitSeconds 0 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "the game lock is someone else's: stopped" }
+}
 function Start-Editor {
+    Guard
     Get-Process FRSWorldEditor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Exe*" } | Stop-Process -Force
     Remove-Item $log -ErrorAction SilentlyContinue
     $script:p = Start-Process "$Exe\FRSWorldEditor.exe" -WorkingDirectory $Exe -PassThru
@@ -69,6 +83,7 @@ function Start-Editor {
 # Posts a command and waits (5 minutes at most) until the log has one more line matching $done; a message box the
 # editor opens meanwhile is printed and answered OK.
 function Run([uint32]$id, [string]$done) {
+    Guard
     $before = @(Select-String -Path $log -Pattern $done).Count
     [Rbl]::PostMessageW($main, 0x0111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null
     $deadline = (Get-Date).AddMinutes(5)
