@@ -1323,7 +1323,9 @@ bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std
     // before it), so the westmost box stays in owned rows.
     const int rowsWest = west < kGridOriginZ ? (int)std::ceil((kGridOriginZ - west) / kGridCell) + 2 : 0;
     if ((kGridRows + rowsWest) * kGridColumns > 0xFFFF) return false;
-    gridRowsWest = rowsWest;
+    // gridRowsWest is set only once the grid really is rewritten with the rows added (end of this function):
+    // the region file's header follows it at Save, and a header grown over an unshifted grid would send every
+    // Palmont point to a cell 96 m * rowsWest away (no collision found anywhere in Palmont).
     const float kOriginX = kGridOriginX, kOriginZ = kGridOriginZ - kGridCell * (float)rowsWest, kCell = kGridCell;
     const int kColumns = kGridColumns, kRowsZ = kGridRows + rowsWest;
     size_t filler = 0;
@@ -1449,6 +1451,7 @@ bool AddToCollisionGrid(ByteSpan raw, const std::vector<GridEntry>& entries, std
     put32(nameRow + 12, (u32)(newNameAt - nameRow));
     out.assign(raw.data, raw.data + filler);
     out.insert(out.end(), laid.begin(), laid.end());
+    gridRowsWest = rowsWest;
     return true;
 }
 

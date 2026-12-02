@@ -655,6 +655,11 @@ bool PatchCollision(const nfs::LoadedSection& loaded, const std::vector<Collisio
             splices.push_back(std::move(splice));
             if (!roadCells.empty()) LOG_INFO("NFS World: %zu road segments listed in the collision grid", roadCells.size());
             roadCells.clear();
+        } else if (!grown.empty()) {
+            // Not the shipped layout, or a cell list would pass 255 entries: the grid and the region file's header
+            // stay as shipped (nfs::gridRowsWest is left at 0), and the grown boxes are not listed.
+            LOG_WARN("NFS World: the collision grid could not take %zu grown boxes; it is written as shipped",
+                     grown.size());
         }
     }
     std::sort(splices.begin(), splices.end(), [](const Splice& a, const Splice& b) { return a.at < b.at; });
