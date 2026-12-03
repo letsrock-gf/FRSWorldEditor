@@ -518,8 +518,8 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     const size_t shippedSegments = t.Segments(), shippedNodes = t.Nodes(), shippedRoads = t.Roads();
 
     // The imported roads first, then the editor's: their loose ends join the game's roads and the imported ones.
-    size_t imported = 0;
-    const auto add = [&](const std::vector<GraphRoad>& list, size_t& count) -> bool {
+    size_t imported = 0, connectors = 0;
+    const auto add = [&](const std::vector<GraphRoad>& list, size_t& count, bool junctions) -> bool {
     // ---- the roads as pieces no longer than a segment may be, in collision axes
     struct Piece { Bezier curve; GraphLeg leg; };
     std::vector<std::vector<Piece>> chains;
@@ -561,6 +561,60 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
         return e;
     };
     for (const auto& chain : chains) { ++endAt(chain.front().curve.a).degree; ++endAt(chain.back().curve.b).degree; }
+
+    // ---- imported roads meet as the shipped ones do: each road ends on a node of its own (its own lane profile,
+    // facing its road), pulled back from the point where three or more meet, and connector segments (flag 0x0001,
+    // road -1) join every pair of those nodes. One shared node would give every other road a foreign profile, and
+    // the lanes jump sideways next to it.
+    struct Member { size_t chain; bool head; Vec3 into; };
+    std::map<std::tuple<long, long, long>, std::vector<Member>> junctionsAt;
+    if (junctions) {
+        const auto keyOf = [](const Vec3& p) { return std::make_tuple(std::lround(p.x * 4.0f), std::lround(p.y * 4.0f), std::lround(p.z * 4.0f)); };
+        const auto width = [](const GraphLeg& l) { return (l.forward + l.backward) * l.laneWidth + l.median + 2.0f * l.shoulder; };
+        std::map<std::tuple<long, long, long>, float> radius;
+        for (const auto& chain : chains)
+            for (const Piece* p : { &chain.front(), &chain.back() }) {
+                const Vec3 at = p == &chain.front() ? p->curve.a : p->curve.b;
+                if (endAt(at).degree < 3) continue;
+                float& r = radius[keyOf(at)];
+                r = std::max(r, std::clamp(0.5f * width(p->leg) + 2.0f, 6.0f, 20.0f));
+            }
+        // The parameter on `c` at arc length `length` from its start.
+        const auto tAt = [](const Bezier& c, float length) {
+            float run = 0.0f;
+            Vec3 previous = c.a;
+            for (int i = 1; i <= 64; ++i) {
+                const Vec3 p = At(c, i / 64.0f);
+                run += Length(p - previous);
+                previous = p;
+                if (run >= length) return i / 64.0f;
+            }
+            return 1.0f;
+        };
+        for (size_t k = 0; k < chains.size(); ++k) {
+            auto& chain = chains[k];
+            const bool single = chain.size() == 1;
+            const float whole = ArcLength(chain.front().curve);
+            for (const bool head : { true, false }) {
+                Piece& p = head ? chain.front() : chain.back();
+                const Vec3 at = head ? p.curve.a : p.curve.b;
+                const auto found = radius.find(keyOf(at));
+                if (found == radius.end()) continue;
+                const float pull = std::min(found->second, 0.4f * (single ? whole : ArcLength(p.curve)));
+                Bezier first, second;
+                if (head) {
+                    Split(p.curve, tAt(p.curve, pull), first, second);
+                    p.curve = second;
+                } else {
+                    const Bezier back{ p.curve.b, p.curve.cb, p.curve.ca, p.curve.a };
+                    Split(back, tAt(back, pull), first, second);
+                    p.curve = { second.b, second.cb, second.ca, second.a };
+                }
+                const Vec3 into = head ? p.curve.a - p.curve.ca : p.curve.b - p.curve.cb;
+                junctionsAt[found->first].push_back({ k, head, Length(into) > 0.01f ? Normalize(into) : Vec3{} });
+            }
+        }
+    }
 
     // ---- loose ends near one of the game's roads join it
     for (auto& [key, end] : ends) {
@@ -644,9 +698,41 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
         ++count;
     }
     for (const i16 road : measured) t.MeasureRoad(road);
+
+    // ---- the connectors of each junction: one between every pair of its roads' end nodes, leaving one road and
+    // entering the other along their directions, both ways, lane map by lane type
+    for (const auto& [key, members] : junctionsAt)
+        for (size_t i = 0; i < members.size(); ++i)
+            for (size_t j = i + 1; j < members.size(); ++j) {
+                const auto nodeOf = [&](const Member& m) {
+                    return (u16)endAt(m.head ? chains[m.chain].front().curve.a : chains[m.chain].back().curve.b).node;
+                };
+                const u16 a = nodeOf(members[i]), b = nodeOf(members[j]);
+                if (a == b || t.Segments() >= kMaxIndex) continue;
+                const Vec3 pa = t.Position(a), pb = t.Position(b);
+                const float third = Length(pb - pa) / 3.0f;
+                // A handle keeps at least a quarter of its length along the chord (a U-turn's would point back out).
+                const Vec3 u = Normalize(pb - pa);
+                const auto along = [&](const Vec3& d) {
+                    const float k = Dot(d, u);
+                    if (k >= 0.25f) return d;
+                    const Vec3 side = d - u * k;
+                    return Length(side) > 0.01f ? Normalize(side) * 0.968f + u * 0.25f : u;
+                };
+                const Vec3 out = along(members[i].into), in = along(members[j].into * -1.0f);
+                const Bezier c{ pa, pa + out * third, pb - in * third, pb };
+                const bool flipA = t.Flipped(a, c.ca - c.a), flipB = t.Flipped(b, c.b - c.cb);
+                const u16 flags = (u16)(0x0101 | (flipA ? 0x0400 : 0) | (flipB ? 0x0200 : 0));
+                const u16 s = t.AddSegment(a, b, c, -1, t.LaneMapByType(t.Profile(a), flipA, t.Profile(b), flipB), flags, true);
+                if (!t.Attach(a, s) || !t.Attach(b, s)) {
+                    error = L"more than seven roads meet at one junction of the road graph";
+                    return false;
+                }
+                ++connectors;
+            }
     return true;
     };
-    if (!add(base, imported) || !add(roads, out.roads)) return false;
+    if (!add(base, imported, true) || !add(roads, out.roads, false)) return false;
     if (t.Roads() > kMaxIndex || t.profiles.size() / kProfile > kMaxIndex || t.laneMaps.size() / kLaneMap > 0xFFFF) {
         error = L"the road graph is full (roads, lane profiles or lane maps)";
         return false;
@@ -709,9 +795,9 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     out.segments = t.Segments() - shippedSegments;
     out.nodes = t.Nodes() - shippedNodes;
     if (!out.wantLines)
-    LOG_INFO("road graph: %zu imported roads and %zu roads of the editor's: %zu segments, %zu nodes and %zu roads added "
-             "to the game's (%zu, %zu, %zu), %zu ends joined to its roads",
-             imported, out.roads, out.segments, out.nodes, t.Roads() - shippedRoads, shippedSegments, shippedNodes, shippedRoads, out.joins);
+    LOG_INFO("road graph: %zu imported roads (%zu junction connectors) and %zu roads of the editor's: %zu segments, %zu nodes and "
+             "%zu roads added to the game's (%zu, %zu, %zu), %zu ends joined to its roads",
+             imported, connectors, out.roads, out.segments, out.nodes, t.Roads() - shippedRoads, shippedSegments, shippedNodes, shippedRoads, out.joins);
     return true;
 }
 
