@@ -142,5 +142,9 @@ constexpr int kTestGizmoStateCommand = 44910;  // each selected object's positio
 constexpr int kTestGizmoDragCommand  = 44911;  // one gizmo drag in the current mode (Viewport::TestGizmoDrag), kept;
                                                // +1 called off with Esc, +2 with the right button
 constexpr int kTestGizmoMixedCommand = 44914;  // the first two copies and the map object itself, Ctrl-clicked
+// The gizmo on collision polygons (tools\nfsw\test_gizmo_collision.ps1): "collision gizmo test: ..." lines; the
+// drags are the commands above.
+constexpr int kTestCollisionPickCommand  = 44915;  // two ground polygons and a barrier near each other, selected, seen from above
+constexpr int kTestCollisionStateCommand = 44916;  // the selection as found, then those three selected again and logged
 
 } // namespace undo

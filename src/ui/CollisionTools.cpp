@@ -442,7 +442,7 @@ void CollisionTools::BuildMenu() {
     ::AppendMenuW(popup_, MF_POPUP, (UINT_PTR)surfaces(kIdSurfaceSelect), L"Set Surface of &Selection");
     ::AppendMenuW(popup_, MF_STRING, kIdAlwaysPresent, L"Make Selection &Always Present");
     ::AppendMenuW(popup_, MF_STRING, kIdCopies, L"Select &Copies in Other Sections");
-    ::AppendMenuW(popup_, MF_STRING, kIdMove, L"&Move Selection\tG");
+    ::AppendMenuW(popup_, MF_STRING, kIdMove, L"&Move Selection");
     ::AppendMenuW(popup_, MF_STRING, kIdFlip, L"&Flip Side of Selection (red <-> blue)\tI");
     ::AppendMenuW(popup_, MF_STRING, kIdDelete, L"&Delete Selection\tDel");
     ::AppendMenuW(popup_, MF_SEPARATOR, 0, nullptr);
@@ -799,6 +799,111 @@ bool CollisionTools::OnCommand(int id) {
             LOG_INFO("redo test: collision %zu polygons, %016llx, log %zu entries", count, (unsigned long long)hash,
                      editor_.Log().size());
             return false;
+        }
+        case undo::kTestCollisionPickCommand: {
+            // The scripted gizmo check: a short barrier and two small pieces of
+            // ground a few metres from it (their copies follow them),
+            // selected and seen from straight above.
+            nfs::World* world = World();
+            if (!std::getenv("FRS_TEST_REDO") || !world) return false;
+            Renderer().SetCollisionVisible(true);
+            const auto& loaded = world->Loaded();
+            size_t barriers = 0;
+            for (u32 s = 0; s < (u32)loaded.size(); ++s) {
+                if (world->IsLibrary(*loaded[s])) continue;
+                for (u32 p = 0; p < (u32)loaded[s]->collision.size(); ++p) {
+                    const std::vector<nfs::CollisionPolygon>& polygons = loaded[s]->collision[p].polygons;
+                    for (u32 b = 0; b < (u32)polygons.size(); ++b) {
+                        const collision::PolygonRef barrier{ s, p, b };
+                        if (!polygons[b].barrier) continue;
+                        ++barriers;
+                        Vec3 ends[4];
+                        GizmoPoints(barrier, ends);
+                        const Vec3 middle = (ends[0] + ends[1]) * 0.5f;
+                        std::vector<collision::PolygonRef> picked{ barrier };
+                        std::vector<Vec3> centres;
+                        float nearest = 1e30f;
+                        for (u32 o = 0; o < (u32)loaded.size() && picked.size() < 3; ++o)
+                        for (u32 q = 0; q < (u32)loaded[o]->collision.size() && picked.size() < 3; ++q)
+                        for (u32 g = 0; g < (u32)loaded[o]->collision[q].polygons.size() && picked.size() < 3; ++g) {
+                            const collision::PolygonRef ref{ o, q, g };
+                            const nfs::CollisionPolygon& ground = loaded[o]->collision[q].polygons[g];
+                            if (ground.barrier || ground.Vertical()) continue;
+                            Vec3 points[4];
+                            const int count = GizmoPoints(ref, points);
+                            Vec3 c{};
+                            for (int k = 0; k < count; ++k) c += points[k];
+                            c = c * (1.0f / (float)count);
+                            bool compact = true;
+                            for (int k = 0; k < count; ++k) compact = compact && Length(points[k] - c) < 12.0f;
+                            const float away = std::hypot(c.x - middle.x, c.y - middle.y);
+                            bool apart = true;
+                            for (const Vec3& other : centres) apart = apart && Length(other - c) > 3.0f;
+                            if (compact && apart && away >= 2.0f) nearest = std::min(nearest, away);
+                            if (!compact || !apart || away < 2.0f || away > 20.0f || std::fabs(c.z - middle.z) > 6.0f) continue;
+                            picked.push_back(ref);
+                            centres.push_back(c);
+                        }
+                        if (picked.size() < 3) {
+                            LOG_INFO("collision gizmo test: barrier %u/%u/%u %.1f m long at %.1f %.1f %.1f: nearest ground %.1f m away, %zu near enough",
+                                     s, p, b, Length(ends[1] - ends[0]), middle.x, middle.y, middle.z, nearest, picked.size() - 1);
+                            continue;
+                        }
+                        testRefs_ = picked;
+                        SelectRefs(picked);
+                        Vec3 centre;
+                        if (!GizmoPivot(centre)) continue;
+                        Camera& camera = host_.viewport->GetCamera();
+                        camera.SetYawPitch(Radians(90.0f), Radians(-89.0f));
+                        camera.SetPosition(centre - camera.Forward() * 45.0f);
+                        if (host_.menuChecks) host_.menuChecks();
+                        LOG_INFO("collision gizmo test: picked a barrier and 2 ground polygons of loaded section %u (barrier in pack %u) "
+                                 "around %.1f %.1f %.1f", s, p, centre.x, centre.y, centre.z);
+                        return true;
+                    }
+                }
+            }
+            LOG_WARN("collision gizmo test: picked nothing (%zu barriers)", barriers);
+            return true;
+        }
+        case undo::kTestCollisionStateCommand: {
+            // The selection as it is (G must leave it), then the polygons under
+            // test selected again (an undo clears it) and logged: per polygon b
+            // (barrier: both ends as drawn, then its four stored heights) or g
+            // (ground: its corners).
+            if (!std::getenv("FRS_TEST_REDO") || !World()) return false;
+            WatchHistory();
+            const auto found = SelectionRefs();
+            bool same = found.size() == testRefs_.size();
+            for (size_t i = 0; same && i < found.size(); ++i)
+                same = found[i].section == testRefs_[i].section && found[i].pack == testRefs_[i].pack &&
+                       found[i].polygon == testRefs_[i].polygon;
+            if (!testRefs_.empty()) SelectRefs(testRefs_);
+            std::string line;
+            for (const collision::PolygonRef& ref : testRefs_) {
+                Vec3 points[4];
+                const int count = GizmoPoints(ref, points);
+                const nfs::CollisionPolygon* polygon = editor_.Polygon(ref);
+                if (!polygon) continue;
+                line += polygon->barrier ? " | b" : " | g";
+                char one[64];
+                for (int k = 0; k < count; ++k) {
+                    std::snprintf(one, sizeof(one), " %.4f %.4f %.4f", points[k].x, points[k].y, points[k].z);
+                    line += one;
+                }
+                if (polygon->barrier)
+                    for (const Vec3& corner : polygon->corners) {
+                        std::snprintf(one, sizeof(one), " %.4f", corner.z);
+                        line += one;
+                    }
+            }
+            const GizmoMode gizmo = host_.viewport->GetGizmoMode();
+            LOG_INFO("collision gizmo test: state %zu, pivot %s, gizmo %s, moving %d, found %zu %s, %zu to undo, %zu to redo%s",
+                     testRefs_.size(), host_.viewport->GetPivotMode() == Viewport::PivotMode::Group ? "group" : "each",
+                     gizmo == GizmoMode::Move ? "move" : gizmo == GizmoMode::Rotate ? "rotate" : "scale",
+                     (moving_ || editor_.Moving()) ? 1 : 0, found.size(), same ? "same" : "other", history_.size(),
+                     redo_.size(), line.c_str());
+            return true;
         }
         case kIdDelete:  DeleteSelection(); return true;
         case kIdAlwaysPresent: ClearSelectionRaceGroup(); return true;
@@ -1494,6 +1599,115 @@ void CollisionTools::EndMove(bool keep) {
 }
 
 // ---------------------------------------------------------------------------
+// The gizmo on a selection
+// ---------------------------------------------------------------------------
+
+int CollisionTools::GizmoPoints(const collision::PolygonRef& ref, Vec3 points[4]) const {
+    const nfs::CollisionPolygon* polygon = editor_.Polygon(ref);
+    if (!polygon) return 0;
+    if (polygon->barrier) {
+        // Only where it stands is stored: its ends, at the height drawn.
+        Vec3 quad[4];
+        editor_.BarrierQuad(ref, quad);
+        points[0] = points[2] = (quad[0] + quad[1]) * 0.5f;
+        points[1] = points[3] = (quad[2] + quad[3]) * 0.5f;
+        return 2;
+    }
+    for (int c = 0; c < 4; ++c) points[c] = polygon->corners[c];
+    return polygon->quad ? 4 : 3;
+}
+
+bool CollisionTools::GizmoPivot(Vec3& pivot) {
+    if (gizmoDragging_) { pivot = gizmoPivot_; return true; }
+    if (mode_ != Mode::None || moving_ || !World() || !Renderer().CollisionVisible() ||
+        Renderer().CollisionSelection().empty() || (host_.busy && host_.busy()))
+        return false;
+    // The centre of the selected polygons' corners.
+    Vec3 sum{};
+    size_t n = 0;
+    for (const collision::PolygonRef& ref : SelectionRefs()) {
+        Vec3 points[4];
+        const int count = GizmoPoints(ref, points);
+        for (int k = 0; k < count; ++k) { sum += points[k]; ++n; }
+    }
+    if (!n) return false;
+    pivot = sum * (1.0f / (float)n);
+    return true;
+}
+
+void CollisionTools::GizmoChanged(const Mat4& transform, bool done, bool keep) {
+    if (!gizmoDragging_) {
+        if (!GizmoPivot(gizmoPivot_)) return;
+        gizmoRefs_.clear();
+        gizmoShapes_.clear();
+        gizmoPoints_.clear();
+        gizmoCentres_.clear();
+        for (const collision::PolygonRef& ref : editor_.WithCopies(SelectionRefs())) {
+            Vec3 points[4];
+            const int count = GizmoPoints(ref, points);
+            if (!count) continue;
+            Vec3 centre{};
+            for (int k = 0; k < count; ++k) centre += points[k];
+            gizmoRefs_.push_back(ref);
+            gizmoShapes_.push_back(*editor_.Polygon(ref));
+            gizmoPoints_.insert(gizmoPoints_.end(), points, points + 4);
+            gizmoCentres_.push_back(centre * (1.0f / (float)count));
+        }
+        // One undo step for the whole drag, as the mesh editor's reshape.
+        if (!editor_.BeginReshape(gizmoRefs_)) return;
+        gizmoDragging_ = true;
+    }
+    // `transform` takes the pivot's frame as the drag began to now: a turn or
+    // scale L (what it does to a direction) and the pivot carried to t. About
+    // the group's centre a point p goes to t + L(p - pivot); about each
+    // polygon's own centre c to c + L(p - c) + (t - pivot), so all of them
+    // travel as far as the pivot did.
+    const Vec3 t = transform.TransformPoint(Vec3{ 0.0f, 0.0f, 0.0f });
+    const bool each = host_.viewport->GetPivotMode() == Viewport::PivotMode::Each;
+    bool changed = false;
+    for (size_t i = 0; i < gizmoRefs_.size(); ++i) {
+        nfs::CollisionPolygon shape = gizmoShapes_[i];
+        if (!done || keep) {
+            const Vec3 c = each ? gizmoCentres_[i] : gizmoPivot_;
+            Vec3 moved[4];
+            for (int k = 0; k < 4; ++k)
+                moved[k] = c + (transform.TransformPoint(gizmoPoints_[i * 4 + k] - c) - t) + (t - gizmoPivot_);
+            if (shape.barrier) {
+                // A barrier keeps its heights (the old move did the same): its
+                // ends stand where theirs went.
+                for (int slot = 0; slot < 4; ++slot) {
+                    shape.corners[slot].x = moved[slot < 2 ? 0 : 1].x;
+                    shape.corners[slot].y = moved[slot < 2 ? 0 : 1].y;
+                }
+            } else {
+                for (int k = 0; k < 4; ++k) shape.corners[k] = moved[k];
+            }
+        }
+        for (int k = 0; k < 4; ++k)
+            if (shape.corners[k].x != gizmoShapes_[i].corners[k].x || shape.corners[k].y != gizmoShapes_[i].corners[k].y ||
+                shape.corners[k].z != gizmoShapes_[i].corners[k].z)
+                changed = true;
+        editor_.SetShape(gizmoRefs_[i], shape);
+    }
+    RefreshAfterEdit();
+    if (!done) return;
+
+    gizmoDragging_ = false;
+    changed = keep && changed;
+    editor_.EndMove(changed);
+    RefreshAfterEdit();
+    LOG_INFO("collision gizmo: %s, %zu polygons (copies included)", changed ? "kept" : keep ? "unchanged" : "called off",
+             gizmoRefs_.size());
+    Status(changed ? L"Collision changed (not written yet: Ctrl+Shift+S). Ctrl+Z undoes."
+                   : L"Collision left as it was.");
+    gizmoRefs_.clear();
+    gizmoShapes_.clear();
+    gizmoPoints_.clear();
+    gizmoCentres_.clear();
+    if (host_.menuChecks) host_.menuChecks();
+}
+
+// ---------------------------------------------------------------------------
 // Viewport input
 // ---------------------------------------------------------------------------
 
@@ -1598,9 +1812,8 @@ bool CollisionTools::KeyDown(WPARAM key, bool repeat) {
         return true;
     }
     if (key == 'Y' && ::GetKeyState(VK_CONTROL) < 0) { Redo(); return true; }
-    if (!repeat && key == 'G' && ::GetKeyState(VK_CONTROL) >= 0 && Renderer().CollisionVisible() &&
-        !Renderer().CollisionSelection().empty())
-        return BeginMove();
+    // G is the viewport's: it brings up the move gizmo, which takes the
+    // selection (GizmoPivot) and leaves the mouse free.
     // I: flip the selection's side (a single key no other viewport tool uses).
     if (!repeat && key == 'I' && ::GetKeyState(VK_CONTROL) >= 0 && ::GetKeyState(VK_SHIFT) >= 0 &&
         ::GetKeyState(VK_MENU) >= 0 && Renderer().CollisionVisible() && !Renderer().CollisionSelection().empty()) {

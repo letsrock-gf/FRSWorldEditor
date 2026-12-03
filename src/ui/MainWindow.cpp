@@ -877,6 +877,7 @@ void MainWindow::OnCreate() {
         host.world = [this] { return world_.get(); };
         host.status = [this](const std::wstring& text) { SetStatusText(2, text); };
         host.menuChecks = [this] { UpdateMenuChecks(); };
+        host.busy = [this] { return meshTools_ && meshTools_->Active(); };
         auto tools = std::make_unique<CollisionTools>(std::move(host));
         collisionTools_ = tools.get();
         extensions_.push_back(std::move(tools));

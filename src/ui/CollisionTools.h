@@ -26,6 +26,7 @@ struct CollisionToolsHost {
     std::function<nfs::World*()> world;
     std::function<void(const std::wstring&)> status;   // the status bar's message part
     std::function<void()> menuChecks;                   // the window's UpdateMenuChecks
+    std::function<bool()> busy;                         // another tool edits the selection (the mesh editor)
 };
 
 // Collision editing inside the editor: the Collision menu, the drawing tools
@@ -38,8 +39,9 @@ struct CollisionToolsHost {
 //   Ctrl+Shift+G  ground: an outline, filled
 // Click to add a point (snapping to collision corners; Alt to place freely),
 // Backspace takes the last back, Enter or a double click finishes, Esc
-// cancels. With collision polygons selected, G moves them (copies in
-// neighbouring sections included), Del deletes them, and the properties
+// cancels. With collision polygons selected, the gizmo (G brings up its move
+// handles) moves, turns and scales them (copies in neighbouring sections
+// included), Del deletes them, and the properties
 // panel sets their surface. Selected objects get collision made from their
 // mesh (the properties panel's Make collision, Ctrl+Shift+K).
 //
@@ -105,6 +107,8 @@ public:
     void MouseMove(int x, int y) override;
     bool MouseWheel(int notches, WPARAM keys) override;
     bool KeyDown(WPARAM key, bool repeat) override;
+    bool GizmoPivot(Vec3& pivot) override;
+    void GizmoChanged(const Mat4& transform, bool done, bool keep) override;
 
 private:
     enum class Mode { None, Barrier, Wall, Ground };
@@ -192,6 +196,18 @@ private:
     Vec3  moveAnchor_{};
     float moveRise_ = 0.0f;
     size_t moveCount_ = 0;
+
+    // The gizmo on the selection. The points it moves of one polygon: its
+    // corners, or a barrier's two ends where they are drawn (then 0 and 1);
+    // returns how many of the four count, 0 for no polygon.
+    int GizmoPoints(const collision::PolygonRef& ref, Vec3 points[4]) const;
+    bool gizmoDragging_ = false;
+    Vec3 gizmoPivot_{};                                  // where the gizmo stood as the drag began
+    std::vector<collision::PolygonRef> gizmoRefs_;       // the selection and its copies
+    std::vector<nfs::CollisionPolygon> gizmoShapes_;     // each as the drag began
+    std::vector<Vec3> gizmoPoints_;                      // four per polygon, as the drag began
+    std::vector<Vec3> gizmoCentres_;                     // each polygon's own centre
+    std::vector<collision::PolygonRef> testRefs_;        // the scripted gizmo check's polygons
 
     HMENU popup_ = nullptr;
 };
