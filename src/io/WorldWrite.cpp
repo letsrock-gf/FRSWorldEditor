@@ -2074,6 +2074,13 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                         }
                         LOG_INFO("NFS World: %zu roads in the road graph of %S (0x3B800): %zu segments, %zu nodes, %zu ends "
                                  "joined to the game's roads", roadGraph.roads, live.c_str(), roadGraph.segments,
+                        // The graph's chunk was built from the shipped file and holds the collision grid's
+                        // header: spliced in, it took the widening above back, the game read section 25000's
+                        // cells 65 rows off and no ground held anywhere (03/12). Widened again here.
+                        if (gridWest && !nfs::GrowCollisionGridWest(layout, nfs::gridRowsWest)) {
+                            report.error = L"The collision grid of " + live + L" could not be widened to the west.";
+                            return false;
+                        }
                                  roadGraph.nodes, roadGraph.joins);
                     }
                     // Last: it moves what follows the visibility container.
