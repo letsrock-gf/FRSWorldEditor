@@ -323,6 +323,115 @@ GridEntry CellsOf(u16 segment, const Bezier& c) {
     return entry;
 }
 
+// ---- the game's load-time traffic pass (0x7EBB00) on a copy of the flags, and the loop 0x892570 never leaves.
+// A segment-direction is s * 2 + d, d = the slot of the node it drives towards (1 = A to B).
+struct TrafficPass {
+    const Tables& t;
+    std::vector<u16> flags;     // 0x2 / 0x8 as 0x7EBB00 leaves them
+    std::vector<u8> noLane;     // by segment-direction: 0x7EA080 holds (no flag it reads changes in the pass)
+
+    explicit TrafficPass(const Tables& tables) : t(tables) {}
+
+    u16 Exit(u16 s, int d) const { return d ? t.B(s) : t.A(s); }
+    // 0x7E58C0 / 0x7EBA50: A to B is dead on 0x2, B to A on 0x2 xor 0x8.
+    bool Alive(u16 s, int d) const { const u16 f = flags[s]; return d ? !(f & 2) : ((f >> 1) & 1) == ((f >> 3) & 1); }
+
+    // 0x7E58C0 / 0x87C970 / 0x88FD10: the live ways on at the exit node, not back along s, not connector to
+    // connector. Returns their count; next = the last one.
+    int Next(u16 s, int d, int& next) const {
+        const u16 n = Exit(s, d);
+        int count = 0;
+        for (size_t k = 0; k < t.Degree(n); ++k) {
+            const u16 c = t.SegmentAt(n, k);
+            if (c == s || ((flags[s] & 1) && (flags[c] & 1))) continue;
+            const int dc = t.A(c) == n ? 1 : 0;
+            if (Alive(c, dc)) { ++count; next = c * 2 + dc; }
+        }
+        return count;
+    }
+
+    // 0x7E1E40 / 0x7E1ED0 / 0x7E1F20: the lane is in this direction's half of the node's profile and of type 1.
+    bool LaneOk(u16 node, bool flip, int lane) const {
+        const i16 p = t.Profile(node);
+        if (p < 0 || (size_t)p >= t.profiles.size() / kProfile) return false;
+        const size_t at = (size_t)p * kProfile;
+        const int count = t.profiles[at], first = t.profiles[at + 1];
+        const int index = flip ? count - lane - 1 : lane;
+        if (lane < (flip ? count - first : first) || index < 0 || index >= 15) return false;
+        return (Get<u32>(t.profiles, at + 4 + 4 * index) & 0xF) == 1;
+    }
+
+    // 0x7EA080: no lane pair of the lane-map walk (0x7E5A40, step 0x7E1F70, end 0x7E20D0) passes 0x7E2160.
+    bool NoLane(u16 s, int d) const {
+        const size_t at = (size_t)t.LaneMap(s) * kLaneMap;
+        if (at + kLaneMap > t.laneMaps.size()) return true;
+        bool bad = false;
+        const auto Byte = [&](int i) -> int { if (i < 0 || i >= (int)kLaneMap) { bad = true; return 0; } return t.laneMaps[at + i]; };
+        const u16 f = flags[s];
+        const bool rev = d == 0;
+        // Profiles at the entry (0x7DFC10) and exit (0x7DFC80) nodes, flipped by 0x400 at A / 0x200 at B.
+        const u16 from = d ? t.A(s) : t.B(s), to = Exit(s, d);
+        const bool flipEntry = rev != (d ? (f & 0x0400) != 0 : (f & 0x0200) != 0);
+        const bool flipExit = rev != (d ? (f & 0x0200) != 0 : (f & 0x0400) != 0);
+        const int endA = rev ? Byte(0x10) : Byte(0), endB = rev ? Byte(0) : Byte(0x10);
+        const auto mapA = [&](int x) { return rev ? Byte(0) - Byte(0x10 + Byte(0x10) - x) - 1 : Byte(x + 1); };
+        const auto mapB = [&](int y) { return rev ? Byte(0x10) - Byte(Byte(0) - y) - 1 : Byte(y + 0x11); };
+        int a = 0, b = 0;
+        for (int step = 0; step < 1000; ++step) {
+            if (a == endA && b == endB) return true;
+            if (LaneOk(from, flipEntry, a) && LaneOk(to, flipExit, b)) return false;
+            const int a1 = a + 1, b1 = b + 1;
+            int na = a, nb = b;
+            if (!(b1 != endB && mapB(b1) == a) && mapA(a) != b1) na = a1;
+            if (!(a1 != endA && mapA(a1) == b) && mapB(b) != a1) nb = b1;
+            if (bad) return true;
+            a = na; b = nb;
+        }
+        return true;
+    }
+
+    // 0x7EBB00: clear 0x8, then 0x7EBA50 on both directions of every segment until none changes. 0x7EBA50 kills a
+    // live direction with no way on (0x7EA010) or no lane (0x7EA080): d 1 flips 0x2 and 0x8, d 0 flips 0x8.
+    void Run() {
+        const size_t n = t.Segments();
+        flags.resize(n);
+        noLane.resize(2 * n);
+        for (size_t s = 0; s < n; ++s) {
+            flags[s] = t.Flags((u16)s) & 0xFFF7;
+            noLane[2 * s] = NoLane((u16)s, 0);
+            noLane[2 * s + 1] = NoLane((u16)s, 1);
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t s = 0; s < n; ++s)
+                for (int d = 0; d < 2; ++d) {
+                    int next = 0;
+                    if (!Alive((u16)s, d) || (Next((u16)s, d, next) && !noLane[2 * s + d])) continue;
+                    if (d) flags[s] ^= 2;
+                    flags[s] ^= 8;
+                    changed = true;
+                }
+        }
+    }
+
+    // 0x892570 follows a lone way on without taking a path entry: a loop of lone ways spins it forever.
+    // Returns a segment-direction on such a loop, or -1.
+    int ForcedLoop() const {
+        const size_t n = 2 * t.Segments();
+        std::vector<int> next(n, -1), walk(n, 0);
+        for (size_t x = 0; x < n; ++x) {
+            int on = 0;
+            if (Alive((u16)(x / 2), (int)(x % 2)) && Next((u16)(x / 2), (int)(x % 2), on) == 1) next[x] = on;
+        }
+        for (size_t start = 0; start < n; ++start) {
+            int x = (int)start;
+            while (x >= 0 && !walk[x]) { walk[x] = (int)start + 1; x = next[x]; }
+            if (x >= 0 && walk[x] == (int)start + 1) return x;
+        }
+        return -1;
+    }
+};
+
 } // namespace
 
 bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& roads, RoadGraph& out,
@@ -474,6 +583,22 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     if (t.Roads() > kMaxIndex || t.profiles.size() / kProfile > kMaxIndex || t.laneMaps.size() / kLaneMap > 0xFFFF) {
         error = L"the road graph is full (roads, lane profiles or lane maps)";
         return false;
+    }
+
+    // ---- no loop traffic cannot leave without a second way on: the game's traffic freezes on it (0x892570)
+    {
+        TrafficPass pass(t);
+        pass.Run();
+        const int loop = pass.ForcedLoop();
+        if (loop >= 0) {
+            const Vec3 c = t.Position(t.A((u16)(loop / 2)));
+            error = L"roads form a loop that traffic cannot leave and that has no junction with a second way on, "
+                    L"and the game freezes on it. One point of the loop, in game axes: ("
+                    + std::to_wstring(std::lround(c.z)) + L", " + std::to_wstring(std::lround(-c.x)) + L", "
+                    + std::to_wstring(std::lround(c.y)) + L"). Add a road that branches off the loop and comes "
+                    L"back to it, or set the loop's roads to \"Traffic: no\" and \"GPS: no\".";
+            return false;
+        }
     }
 
     // ---- list 3 of the collision grid: every new segment, and both halves of the game's that were split
