@@ -7605,6 +7605,13 @@ private:
                     if (used.count(first)) break;
                     u32 node = leader(end);
                     if (pass == 0 && at[node].size() == 2) continue;
+        // ponytail: off unless FRS_ROAD_GRAPH is set. With the added roads in the graph the game streams nothing
+        // at a spot of an added area: empty world, the car falls; the same bake without the G lines is whole
+        // (A/B in the game, 03/12). On again when the graph writer is fixed.
+        if (!_wgetenv(L"FRS_ROAD_GRAPH")) {
+            out.clear();
+            return L"roads left out of the game's road graph (no traffic or GPS on them)";
+        }
                     nfs::GraphRoad road;
                     for (const roads::Segment* s = first; s && !used.count(s);) {
                         used.insert(s);
