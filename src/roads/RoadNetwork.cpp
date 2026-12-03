@@ -515,7 +515,10 @@ void BuildStretch(const RoadProfile& p, const std::vector<Station>& stations, si
                 const float uh0 = rise0 / std::max(0.01f, p.wallHeight + depth);
                 const float uh1 = rise1 / std::max(0.01f, p.wallHeight + depth);
                 if (depth < 0.01f) {
-                    for (int face = -1; face <= 1; face += 2) {
+                    // The face towards the road first: the game draws one side
+                    // only and the OBJ reader keeps the first of a back-to-back
+                    // pair, so this is the one seen in the game.
+                    for (int face : { -side, side }) {
                         const Vec3 n = s0.right * (float)face;
                         AddQuad(g, Vertex(at(s0, x, base0), n, 0, v0, color), Vertex(at(s0, x, top0), n, rise0 / std::max(0.01f, p.wallHeight), v0, color),
                                 Vertex(at(s1, x, top1), n, rise1 / std::max(0.01f, p.wallHeight), v1, color),
@@ -595,7 +598,7 @@ void BuildStretch(const RoadProfile& p, const std::vector<Station>& stations, si
                 const float xa = x + in * profile[k][0] * scale, ha = base + profile[k][1] * scale;
                 const float xb = x + in * profile[k + 1][0] * scale, hb = base + profile[k + 1][1] * scale;
                 const float ua = (float)k / 4.0f, ub = (float)(k + 1) / 4.0f;
-                for (int face = -1; face <= 1; face += 2) {
+                for (int face : { 1, -1 }) {       // towards the road first, as the flat wall
                     const Vec3 n = s0.right * (in * (float)face);
                     AddQuad(g, Vertex(at(s0, xa, ha), n, ua, v0, color), Vertex(at(s0, xb, hb), n, ub, v0, color),
                             Vertex(at(s1, xb, hb), n, ub, v1, color), Vertex(at(s1, xa, ha), n, ua, v1, color), n);

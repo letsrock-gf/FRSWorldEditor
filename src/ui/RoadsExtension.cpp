@@ -2708,8 +2708,8 @@ private:
             hash *= 1099511628211ull;
         };
         // The bake's own version: raised when what a bake writes changes
-        // (2: ground collision faces up; 3: loose road ends join the game's routes; 4: lane slots as the game fills them; 5: dead ends marked; 6: pieces kept in sections loaded all along them), so the next start bakes again.
-        mix("bake 12");
+        // (2: ground collision faces up; 3: loose road ends join the game's routes; 4: lane slots as the game fills them; 5: dead ends marked; 6: pieces kept in sections loaded all along them; 13: flat walls and guardrails keep the face towards the road), so the next start bakes again.
+        mix("bake 13");
         for (const std::wstring& path : { NetworkPath(), TerrainPath() }) {
             std::ifstream in(path, std::ios::binary);
             mix(in ? std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()) : std::string());
