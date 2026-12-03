@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <tuple>
@@ -237,6 +239,39 @@ struct Tables {
         for (int i = 0; i < countB && i < 15; ++i) record[0x11 + i] = (u8)into(i, countB, firstB, countA, firstA);
         return FindOrAdd(laneMaps, record);
     }
+    // The same, but each half is shifted so that the lanes that drive nearest the middle meet: with a median, a
+    // shoulder of a one-way road or a node passed head on, the halves' first lanes are not both driving lanes
+    // and LaneMapOf pairs a lane with a verge (0x7EA080 then finds no lane pair and the direction dies).
+    u16 LaneMapByType(i16 profileA, bool flipA, i16 profileB, bool flipB) {
+        struct End { int count = 0, first = 0; int with = -1, against = -1; };   // nearest-middle driving lanes
+        const auto end = [&](i16 p, bool flip) {
+            End e;
+            Lanes(p, flip, e.count, e.first);
+            if (p < 0 || (size_t)p >= profiles.size() / kProfile) return e;
+            const size_t at = (size_t)p * kProfile;
+            const auto drives = [&](int i) { const int k = flip ? e.count - 1 - i : i;
+                                             return k >= 0 && k < 15 && (Get<u32>(profiles, at + 4 + 4 * k) & 0xF) == 1; };
+            for (int i = e.first; i < e.count && e.with < 0; ++i) if (drives(i)) e.with = i;
+            for (int i = e.first - 1; i >= 0 && e.against < 0; --i) if (drives(i)) e.against = i;
+            return e;
+        };
+        const End a = end(profileA, flipA), b = end(profileB, flipB);
+        const auto into = [](int i, const End& e1, const End& e2) {
+            if (i < e1.first) {
+                const int shift = e1.against >= 0 && e2.against >= 0 ? e2.against - e1.against : e2.first - e1.first;
+                return e2.first > 0 ? std::clamp(i + shift, 0, e2.first - 1) : 0;
+            }
+            const int shift = e1.with >= 0 && e2.with >= 0 ? e2.with - e1.with : e2.first - e1.first;
+            return e2.count > e2.first ? std::clamp(i + shift, e2.first, e2.count - 1) : std::max(0, e2.count - 1);
+        };
+        u8 record[kLaneMap] = {};
+        record[0] = (u8)a.count;
+        for (int i = 0; i < a.count && i < 15; ++i) record[1 + i] = (u8)into(i, a, b);
+        record[0x10] = (u8)b.count;
+        for (int i = 0; i < b.count && i < 15; ++i) record[0x11 + i] = (u8)into(i, b, a);
+        return FindOrAdd(laneMaps, record);
+    }
+    void SetLaneMap(u16 s, u16 laneMap) { Put<u16>(segments, s * kSegment + 0x0A, laneMap); }
 
     // Whether the profile of node `n` is reversed for a segment that passes it heading `travel` (from its node
     // A to its node B): two segments that run on through a node the same way carry the same bit there, two
@@ -265,7 +300,7 @@ struct Tables {
         Put<u16>(segments, s * kSegment + 0x0A, LaneMapOf(count, lanesFirst, count, lanesFirst));
         SetFlags(s, (u16)((flags & ~0x0200) | (flipA ? 0x0200 : 0)));
         SetCurve(s, first);
-        const u16 rest = AddSegment(middle, b, second, Road(s), laneMap, flags, false);
+        const u16 rest = AddSegment(middle, b, second, Road(s), laneMap, flags, ours[s]);
         Replace(b, s, rest);
         Attach(middle, s);
         Attach(middle, rest);
@@ -367,7 +402,7 @@ struct TrafficPass {
         if (at + kLaneMap > t.laneMaps.size()) return true;
         bool bad = false;
         const auto Byte = [&](int i) -> int { if (i < 0 || i >= (int)kLaneMap) { bad = true; return 0; } return t.laneMaps[at + i]; };
-        const u16 f = flags[s];
+        const u16 f = t.Flags(s);   // only 0x400 / 0x200, which the pass leaves alone: usable before Run
         const bool rev = d == 0;
         // Profiles at the entry (0x7DFC10) and exit (0x7DFC80) nodes, flipped by 0x400 at A / 0x200 at B.
         const u16 from = d ? t.A(s) : t.B(s), to = Exit(s, d);
@@ -434,8 +469,30 @@ struct TrafficPass {
 
 } // namespace
 
-bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& roads, RoadGraph& out,
-                    std::wstring& error) {
+bool ParseGraphLine(const char* line, unsigned& road, GraphLeg& leg) {
+    return std::sscanf(line, "G %u %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &road, &leg.forward, &leg.backward,
+                       &leg.laneWidth, &leg.shoulder, &leg.median, &leg.p0.x, &leg.p0.y, &leg.p0.z, &leg.p1.x, &leg.p1.y,
+                       &leg.p1.z, &leg.p2.x, &leg.p2.y, &leg.p2.z, &leg.p3.x, &leg.p3.y, &leg.p3.z) == 18 && road <= 100000;
+}
+
+std::vector<GraphRoad> ReadGraphRoads(const std::wstring& path) {
+    std::vector<GraphRoad> roads;
+    FILE* file = _wfopen(path.c_str(), L"rb");
+    if (!file) return roads;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), file)) {
+        unsigned road = 0;
+        GraphLeg leg;
+        if (line[0] != 'G' || !ParseGraphLine(line, road, leg)) continue;
+        if (roads.size() <= road) roads.resize(road + 1);
+        roads[road].legs.push_back(leg);
+    }
+    std::fclose(file);
+    return roads;
+}
+
+bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& base, const std::vector<GraphRoad>& roads,
+                    RoadGraph& out, std::wstring& error) {
     size_t chunkAt = 0, chunkSize = 0;
     if (!FindChunk(region, chunkAt, chunkSize)) { error = L"the region file has no road graph (chunk 0x3B800)"; return false; }
     const size_t start = (chunkAt + 15) & ~(size_t)15;
@@ -460,10 +517,13 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     t.ours.assign(t.Segments(), false);
     const size_t shippedSegments = t.Segments(), shippedNodes = t.Nodes(), shippedRoads = t.Roads();
 
+    // The imported roads first, then the editor's: their loose ends join the game's roads and the imported ones.
+    size_t imported = 0;
+    const auto add = [&](const std::vector<GraphRoad>& list, size_t& count) -> bool {
     // ---- the roads as pieces no longer than a segment may be, in collision axes
     struct Piece { Bezier curve; GraphLeg leg; };
     std::vector<std::vector<Piece>> chains;
-    for (const GraphRoad& road : roads) {
+    for (const GraphRoad& road : list) {
         std::vector<GraphLeg> legs = road.legs;
         if (legs.empty()) continue;
         // Lanes against the line only: the same road drawn the other way.
@@ -508,7 +568,7 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
         float best = kReach, bestT = 0.0f;
         int bestSegment = -1;
         for (size_t s = 0; s < t.Segments(); ++s) {
-            if (t.ours[s] || t.Road((u16)s) < 0) continue;
+            if (t.Road((u16)s) < 0) continue;
             const Vec3 a = t.Position(t.A((u16)s)), b = t.Position(t.B((u16)s));
             const float reach = Length(b - a) + best;      // the curve stays within its chord's length of either end
             if (Length(end.position - a) > reach && Length(end.position - b) > reach) continue;
@@ -570,6 +630,10 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
             t.Lanes(t.Profile(to), flipB, countB, firstB);
             const u16 flags = (u16)(0x0100 | (flipA ? 0x0400 : 0) | (flipB ? 0x0200 : 0) | (chain[i].leg.backward == 0 ? 0x0040 : 0));
             const u16 s = t.AddSegment(from, to, c, road, t.LaneMapOf(countA, firstA, countB, firstB), flags, true);
+            // A way the leg has lanes for but no lane pair across it (0x7EA080): the lane map by lane type.
+            const TrafficPass probe(t);
+            if ((chain[i].leg.forward > 0 && probe.NoLane(s, 1)) || (chain[i].leg.backward > 0 && probe.NoLane(s, 0)))
+                t.SetLaneMap(s, t.LaneMapByType(t.Profile(from), flipA, t.Profile(to), flipB));
             if (!t.Attach(from, s) || !t.Attach(to, s)) {
                 error = L"more than seven roads meet at one node of the road graph";
                 return false;
@@ -577,9 +641,12 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
             from = to;
         }
         measured.push_back(road);
-        ++out.roads;
+        ++count;
     }
     for (const i16 road : measured) t.MeasureRoad(road);
+    return true;
+    };
+    if (!add(base, imported) || !add(roads, out.roads)) return false;
     if (t.Roads() > kMaxIndex || t.profiles.size() / kProfile > kMaxIndex || t.laneMaps.size() / kLaneMap > 0xFFFF) {
         error = L"the road graph is full (roads, lane profiles or lane maps)";
         return false;
@@ -642,9 +709,9 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     out.segments = t.Segments() - shippedSegments;
     out.nodes = t.Nodes() - shippedNodes;
     if (!out.wantLines)
-    LOG_INFO("road graph: %zu roads of the editor's: %zu segments, %zu nodes and %zu roads added to the game's "
-             "(%zu, %zu, %zu), %zu ends joined to its roads",
-             out.roads, out.segments, out.nodes, t.Roads() - shippedRoads, shippedSegments, shippedNodes, shippedRoads, out.joins);
+    LOG_INFO("road graph: %zu imported roads and %zu roads of the editor's: %zu segments, %zu nodes and %zu roads added "
+             "to the game's (%zu, %zu, %zu), %zu ends joined to its roads",
+             imported, out.roads, out.segments, out.nodes, t.Roads() - shippedRoads, shippedSegments, shippedNodes, shippedRoads, out.joins);
     return true;
 }
 

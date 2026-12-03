@@ -47,9 +47,18 @@ struct RoadGraph {
 // list keeps them as G lines). ponytail: one region open at a time, so one list.
 std::vector<GraphRoad>& WorldGraphRoads();
 
-// The shipped graph of `region` (L5RA.BUN as shipped) with `roads` added.
-bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& roads, RoadGraph& out,
-                    std::wstring& error);
+// One G line of a road list: "G <road> <forward> <backward> <laneWidth> <shoulder> <median>" and the curve's four
+// points. False when the line is not one.
+bool ParseGraphLine(const char* line, unsigned& road, GraphLeg& leg);
+
+// The roads of a file of G lines (routes-<region>.txt: roads imported from another game's routes); empty when the
+// file is missing.
+std::vector<GraphRoad> ReadGraphRoads(const std::wstring& path);
+
+// The shipped graph of `region` (L5RA.BUN as shipped) with `base` (imported roads) added first, then `roads` (the
+// editor's), whose loose ends may join the game's roads and the imported ones.
+bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>& base, const std::vector<GraphRoad>& roads,
+                    RoadGraph& out, std::wstring& error);
 
 // Puts `payload` in place of chunk 0x3B800's. What follows moves by a multiple
 // of 16 and L5RA.HOT's rows follow, as with the file's other grown chunks.

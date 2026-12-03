@@ -7635,7 +7635,8 @@ private:
         nfs::RoadGraph graph;
         graph.wantLines = true;
         std::wstring error;
-        if (!nfs::BuildRoadGraph(graphShipped_, WorldGraphOf(), graph, error)) LOG_WARN("road graph view: %S", error.c_str());
+        const std::vector<nfs::GraphRoad> imported = nfs::ReadGraphRoads(app_.ModelsFolder() + L"\\routes-" + world->Region() + L".txt");
+        if (!nfs::BuildRoadGraph(graphShipped_, imported, WorldGraphOf(), graph, error)) LOG_WARN("road graph view: %S", error.c_str());
         worldLines_ = std::move(graph.lines);
         app_.Status(Fmt(L"Road graph: %zu roads of yours in it, %zu ends joined to the game's roads (green: yours, "
                         L"yellow: a road of the game's cut where one joins, white: the game's, grey: inside junctions). "

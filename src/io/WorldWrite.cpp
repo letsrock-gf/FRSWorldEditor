@@ -1308,10 +1308,7 @@ size_t LoadWorldEdits(nfs::World& world, const std::wstring& realTracksFolder) {
             // A leg of a road in the game's road graph: road, lanes, widths, its curve's four points.
             unsigned road = 0;
             nfs::GraphLeg leg;
-            if (std::sscanf(line, "G %u %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &road, &leg.forward, &leg.backward,
-                            &leg.laneWidth, &leg.shoulder, &leg.median, &leg.p0.x, &leg.p0.y, &leg.p0.z, &leg.p1.x, &leg.p1.y,
-                            &leg.p1.z, &leg.p2.x, &leg.p2.y, &leg.p2.z, &leg.p3.x, &leg.p3.y, &leg.p3.z) != 18 || road > 100000)
-                continue;
+            if (!nfs::ParseGraphLine(line, road, leg)) continue;
             if (nfs::WorldGraphRoads().size() <= road) nfs::WorldGraphRoads().resize(road + 1);
             nfs::WorldGraphRoads()[road].legs.push_back(leg);
             ++applied;
@@ -1606,9 +1603,22 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                           leg.p1.x, leg.p1.y, leg.p1.z, leg.p2.x, leg.p2.y, leg.p2.z, leg.p3.x, leg.p3.y, leg.p3.z);
             list += line;
         }
-    if (!nfs::WorldGraphRoads().empty()) {
+    // Roads imported from another game's routes, as G lines (the edit list's): routes-<region>.txt in the
+    // editor's models folder (nfsw-models beside the exe), not in the edit list; they go in at every save.
+    std::vector<nfs::GraphRoad> importedRoads;
+    {
+        wchar_t self[MAX_PATH] = {};
+        ::GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring path = self;
+        path.resize(path.find_last_of(L'\\'));
+        importedRoads = nfs::ReadGraphRoads(path + L"\\nfsw-models\\routes-" + world.Region() + L".txt");
+        size_t legs = 0;
+        for (const nfs::GraphRoad& road : importedRoads) legs += road.legs.size();
+        if (!importedRoads.empty()) LOG_INFO("road graph: %zu imported roads (%zu legs) from routes-%S.txt", importedRoads.size(), legs, world.Region().c_str());
+    }
+    if (!nfs::WorldGraphRoads().empty() || !importedRoads.empty()) {
         std::wstring why;
-        if (!nfs::BuildRoadGraph(shippedRegion, nfs::WorldGraphRoads(), roadGraph, why)) {
+        if (!nfs::BuildRoadGraph(shippedRegion, importedRoads, nfs::WorldGraphRoads(), roadGraph, why)) {
             report.error = L"The roads' traffic and GPS could not be written: " + why;
             return false;
         }
