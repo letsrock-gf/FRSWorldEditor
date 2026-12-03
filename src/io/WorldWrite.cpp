@@ -1734,11 +1734,15 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                                L"again from the shipped ones. Nothing was written.";
                 return false;
             }
-            // ponytail: other files only warn; W991 (STREAML5RA_0xD4E798F8.BUN) is like this since 27/11 and would
-            // stop every save. Refuse them too once it is dealt with.
-            if (stale)
-                LOG_WARN("NFS World: %S is %llu bytes, %zu as shipped, and this save leaves it: the section table "
-                         "will say the shipped size", file.c_str(), (unsigned long long)size, was.size);
+            // Any other file an earlier save grew and nothing needs any more goes back as shipped: the section
+            // table states the shipped size, and the game reading 526464 bytes of the 826880 an old save left in
+            // STREAML5RA_0xD4E798F8.BUN (W991, since 27/11) crashed on its texture packs near (6722, -1298)
+            // (nfsw.exe+0x34B5B3 and +0x2437C0, three launches of three; none with the shipped file, 03/12).
+            if (stale) {
+                LOG_WARN("NFS World: %S is %llu bytes, %zu as shipped, and nothing in this save needs it: put back "
+                         "as shipped", file.c_str(), (unsigned long long)size, was.size);
+                fate[k] = kPutBack;
+            }
         }
         return true;
     };
