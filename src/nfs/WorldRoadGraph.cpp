@@ -201,15 +201,32 @@ struct Tables {
         std::vector<Lane> lanes;
         const float w = leg.laneWidth, shoulder = std::clamp(leg.shoulder, 1.0f, 4.0f);
         const int b = leg.backward, f = leg.forward;
+        int first = b ? b + 1 : 0;
+        if (!leg.offsets.empty()) {
+            // Imported one-way leg: each lane where the source game puts it, as wide as the gap to its neighbours
+            // (a lone lane: laneWidth), a shoulder outside each outer lane.
+            const auto& o = leg.offsets;
+            const size_t n = o.size();
+            const auto width = [&](size_t k) {
+                float gap = 1e9f;
+                if (k > 0) gap = std::min(gap, o[k] - o[k - 1]);
+                if (k + 1 < n) gap = std::min(gap, o[k + 1] - o[k]);
+                return gap > 1e8f ? w : std::clamp(gap, 2.0f, 6.0f);
+            };
+            lanes.push_back({ 3, shoulder, o[0] - width(0) * 0.5f - shoulder * 0.5f });
+            for (size_t k = 0; k < n; ++k) lanes.push_back({ 1, width(k), o[k] });
+            lanes.push_back({ 3, shoulder, o[n - 1] + width(n - 1) * 0.5f + shoulder * 0.5f });
+            first = 0;
+        } else {
         // One way: the lanes sit about the line. Two ways: the line (or the median) parts them.
         const float left = b ? leg.median * 0.5f + b * w : f * w * 0.5f;
         const float start = b ? leg.median * 0.5f : -f * w * 0.5f;
         lanes.push_back({ 3, shoulder, -(left + shoulder * 0.5f) });
         for (int k = b - 1; k >= 0; --k) lanes.push_back({ 1, w, -(leg.median * 0.5f + (k + 0.5f) * w) });
-        const int first = b ? b + 1 : 0;
         if (b && leg.median > 0.1f) lanes.push_back({ 4, leg.median, 0.0f });
         for (int k = 0; k < f; ++k) lanes.push_back({ 1, w, start + (k + 0.5f) * w });
         lanes.push_back({ 3, shoulder, start + f * w + shoulder * 0.5f });
+        }
         if (lanes.size() > 15) lanes.resize(15);
         u8 record[kProfile];
         for (size_t at = 4; at < kProfile; at += 4) { const u32 fill = 0xFEBFFAFF; std::memcpy(record + at, &fill, 4); }
@@ -470,9 +487,28 @@ struct TrafficPass {
 } // namespace
 
 bool ParseGraphLine(const char* line, unsigned& road, GraphLeg& leg) {
-    return std::sscanf(line, "G %u %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &road, &leg.forward, &leg.backward,
-                       &leg.laneWidth, &leg.shoulder, &leg.median, &leg.p0.x, &leg.p0.y, &leg.p0.z, &leg.p1.x, &leg.p1.y,
-                       &leg.p1.z, &leg.p2.x, &leg.p2.y, &leg.p2.z, &leg.p3.x, &leg.p3.y, &leg.p3.z) == 18 && road <= 100000;
+    int used = 0;
+    if (std::sscanf(line, "G %u %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f%n", &road, &leg.forward, &leg.backward,
+                    &leg.laneWidth, &leg.shoulder, &leg.median, &leg.p0.x, &leg.p0.y, &leg.p0.z, &leg.p1.x, &leg.p1.y,
+                    &leg.p1.z, &leg.p2.x, &leg.p2.y, &leg.p2.z, &leg.p3.x, &leg.p3.y, &leg.p3.z, &used) != 18 || road > 100000)
+        return false;
+    // Imported roads: " O <offset per forward lane>" and " C" (connector).
+    const char* p = line + used;
+    while (*p == ' ') ++p;
+    if (*p == 'O') {
+        ++p;
+        for (int k = 0; k < leg.forward && k < 15; ++k) {
+            float v = 0.0f;
+            int n = 0;
+            if (std::sscanf(p, " %f%n", &v, &n) != 1) return false;
+            leg.offsets.push_back(v);
+            p += n;
+        }
+        if ((int)leg.offsets.size() != leg.forward || leg.backward != 0) return false;
+        while (*p == ' ') ++p;
+    }
+    leg.connector = *p == 'C';
+    return true;
 }
 
 std::vector<GraphRoad> ReadGraphRoads(const std::wstring& path) {
@@ -568,7 +604,11 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
     // the lanes jump sideways next to it.
     struct Member { size_t chain; bool head; Vec3 into; };
     std::map<std::tuple<long, long, long>, std::vector<Member>> junctionsAt;
-    if (junctions) {
+    // A routes file that places every lane and names its connectors (the source game's own links) brings its
+    // junctions with it: its roads meet only where it says, each node with the profile of the road leaving it.
+    const bool explicitLinks = junctions && std::any_of(chains.begin(), chains.end(), [](const std::vector<Piece>& c) {
+        return !c.front().leg.offsets.empty() || c.front().leg.connector; });
+    if (junctions && !explicitLinks) {
         const auto keyOf = [](const Vec3& p) { return std::make_tuple(std::lround(p.x * 4.0f), std::lround(p.y * 4.0f), std::lround(p.z * 4.0f)); };
         const auto width = [](const GraphLeg& l) { return (l.forward + l.backward) * l.laneWidth + l.median + 2.0f * l.shoulder; };
         std::map<std::tuple<long, long, long>, float> radius;
@@ -651,6 +691,15 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
         if (!out.wantLines) LOG_INFO("road graph: a road's end joins the game's node %u (segment %u), %.1f m away", node, s, best);
     }
 
+    // ---- explicit links: a node where roads meet takes the profile of a road that leaves it (the source game
+    // places a node's lanes on the stretch leaving it)
+    const size_t ownNodes = t.Nodes();     // nodes from here on are the routes file's own
+    if (explicitLinks)
+        for (const auto& chain : chains) {
+            End& head = endAt(chain.front().curve.a);
+            if (head.node < 0) head.node = t.AddNode(head.position, (i16)t.ProfileOf(chain.front().leg));
+        }
+
     // ---- the roads themselves
     std::vector<i16> measured;
     for (const auto& chain : chains) {
@@ -661,9 +710,10 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
             return false;
         }
         const auto drivable = [](const GraphLeg& l) { return l.forward + l.backward; };
-        i16 road = head.extend >= 0 ? head.extend : tail.extend;
-        if (road < 0) road = t.AddRoad(nullptr, drivable(chain.front().leg));
-        else if (head.extend >= 0 && tail.extend >= 0 && tail.extend != head.extend)
+        const bool connector = chain.front().leg.connector;   // a junction connector of the routes file: road -1
+        i16 road = connector ? -1 : head.extend >= 0 ? head.extend : tail.extend;
+        if (road < 0 && !connector) road = t.AddRoad(nullptr, drivable(chain.front().leg));
+        else if (!connector && head.extend >= 0 && tail.extend >= 0 && tail.extend != head.extend)
             // It joins two dead ends: the three are one road now.
             for (size_t s = 0; s < t.Segments(); ++s)
                 if (t.Road((u16)s) == tail.extend) t.SetRoad((u16)s, road);
@@ -678,15 +728,24 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
             const Vec3 a = t.Position(from), b = t.Position(to);
             c.ca += a - c.a; c.a = a;
             c.cb += b - c.b; c.b = b;
-            const bool flipA = t.Flipped(from, c.ca - c.a), flipB = t.Flipped(to, c.b - c.cb);
+            // Every leg of a routes file with explicit links is one-way and runs on through its nodes (in at B, out
+            // at A), so at its own nodes all carry the same profile bit, whatever angle a connector turns: the
+            // tangent test would reverse a connector that leaves a road at more than 90 degrees and kill its lanes.
+            const auto flipAt = [&](u16 n, const Vec3& travel) {
+                if (!explicitLinks || n < ownNodes || !t.Degree(n)) return t.Flipped(n, travel);
+                const u16 ref = t.SegmentAt(n, 0);
+                return (t.Flags(ref) & (t.A(ref) == n ? 0x0400 : 0x0200)) != 0;
+            };
+            const bool flipA = flipAt(from, c.ca - c.a), flipB = flipAt(to, c.b - c.cb);
             int countA, firstA, countB, firstB;
             t.Lanes(t.Profile(from), flipA, countA, firstA);
             t.Lanes(t.Profile(to), flipB, countB, firstB);
-            const u16 flags = (u16)(0x0100 | (flipA ? 0x0400 : 0) | (flipB ? 0x0200 : 0) | (chain[i].leg.backward == 0 ? 0x0040 : 0));
-            const u16 s = t.AddSegment(from, to, c, road, t.LaneMapOf(countA, firstA, countB, firstB), flags, true);
+            const u16 flags = (u16)((connector ? 0x0101 : 0x0100) | (flipA ? 0x0400 : 0) | (flipB ? 0x0200 : 0) | (chain[i].leg.backward == 0 ? 0x0040 : 0));
+            const u16 s = t.AddSegment(from, to, c, road, connector ? t.LaneMapByType(t.Profile(from), flipA, t.Profile(to), flipB)
+                                                                    : t.LaneMapOf(countA, firstA, countB, firstB), flags, true);
             // A way the leg has lanes for but no lane pair across it (0x7EA080): the lane map by lane type.
             const TrafficPass probe(t);
-            if ((chain[i].leg.forward > 0 && probe.NoLane(s, 1)) || (chain[i].leg.backward > 0 && probe.NoLane(s, 0)))
+            if (!connector && ((chain[i].leg.forward > 0 && probe.NoLane(s, 1)) || (chain[i].leg.backward > 0 && probe.NoLane(s, 0))))
                 t.SetLaneMap(s, t.LaneMapByType(t.Profile(from), flipA, t.Profile(to), flipB));
             if (!t.Attach(from, s) || !t.Attach(to, s)) {
                 error = L"more than seven roads meet at one node of the road graph";
@@ -694,6 +753,7 @@ bool BuildRoadGraph(const std::vector<u8>& region, const std::vector<GraphRoad>&
             }
             from = to;
         }
+        if (connector) { ++connectors; continue; }
         measured.push_back(road);
         ++count;
     }

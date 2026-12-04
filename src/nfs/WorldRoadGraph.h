@@ -21,6 +21,11 @@ struct GraphLeg {
     Vec3  p0, p1, p2, p3;
     int   forward = 1, backward = 1;
     float laneWidth = 4.0f, shoulder = 2.0f, median = 0.0f;   // metres
+    // Imported roads only (routes file): each forward lane's offset from the line, left to right, positive = right
+    // of travel (one-way legs; empty = lanes laid out by laneWidth and median), and a leg that is a junction
+    // connector (a branch link of the source game) rather than a road.
+    std::vector<float> offsets;
+    bool connector = false;
 };
 
 // Legs head to tail between two nodes where roads meet or end.

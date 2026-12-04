@@ -112,7 +112,7 @@ travel is `(dy, −dx)` (Z up, x east, y north).
 | 0x21 | i8 | slope along the road = 128·Δz/Δs to the next node | [V] all nodes within 2 units |
 | 0x22 | i8 ×2 | racing line, forward and backward: lateral offset / 128 × max(half-widths). Read like lane index 0/1. On retail circuits line 0 is on the inside of corners and line 1 is its mirror (positive = right of travel) | [V] read by `0x401C40` index 0/1; meaning [I]; circuits [V] files |
 | 0x24 | i8 ×4 | **forward lanes**: offset = v/128 × max(`+0x14`, `+0x16`) m, positive = right of travel; `−1` = no lane | [V] `0x401C40`; edges contain 99.9% |
-| 0x28 | i8 ×4 | **backward lanes**, same units, measured in the reversed direction (positive = left of the node direction) | [V] fits the left half-width |
+| 0x28 | i8 ×4 | **backward lanes**, same units, measured across the reversed direction of node k − 1 (positive = right of backward travel); the stretch k → k − 1 | [V] `0x5DD360`, `0x5DD490` (§3a) |
 | 0x2C | u8 ×2 | **racing-line speed** in m/s, the speed AI aims at on that line; 100 = no limit. 100, 100 in the free-roam files. Recomputed at load on routes with `0x40` and without `0x200`; kept from the file on `0x200` routes (§6a) | [V] code `sub_41C380`, `sub_40A6E0`; in game |
 | 0x2E | u8 ×8 | **lane speed**, per lane slot: 6 = unused, 6..20 used, lower on bends (mean 18 straight → 7 at 3°/m). Probably m/s | [V] read `0x401CA0`; unit [I] |
 | 0x36 | u16 | 0 (one node 0xC1) | |
@@ -162,6 +162,27 @@ Types in the nibbles, as the code treats them **[V]** `0x5DE398..0x5DE47F` and
 
 Pairs (A, B) in L4RA: 4/7 985, 2/2 886, 2/7 793 (racers and GPS only), 4/4 264, 4/10 191,
 7/7 87.
+
+### 3a. How traffic (mode 1) follows routes **[V]** (SPEED2.EXE, read by REA, 2026-12-03)
+
+- Next step `0x41EC20`: only the current node's two signpost slots are looked at. A signpost is usable when its bit 18
+  matches the direction of travel (0 = forward). Taking it, the direction on the destination = direction XOR bit 23.
+  With none taken: node index ±1, and past either end the path ends. There is no proximity search and no other handover.
+- Decision `0x413BB0`: B = 2 is always taken. B = 7, 5 and 10 are never taken (5/10 also mark the destination route
+  as a dead end). B = 4 is taken with probability 0.5; with bit 26 set, only if the destination route has the car's
+  lane (route header `+0x84 + lane`). A bit-26 link is refused within 30 m of the previous one.
+- Bit 26 = lane change, a blended move (`0x41EE20`). In L4RA by A/B: 4/7 ×304, 4/4 ×190, 7/7 ×58, 2/2 ×29.
+- Arrival: the destination node, or the first node along the destination that is 3.0 m ahead of the source node.
+  The car keeps its lane index. No authored curve: it drives point to point.
+- Lanes (`0x401C40`, `0x5DD360`, `0x5DD490`): the byte at node k places the lane on the stretch leaving k in that
+  direction. Backward lanes (`+0x28..0x2B`) are measured across the reversed direction of node k − 1.
+  Gaps between neighbouring lanes of a node: p5 3.28, median 3.92, p95 4.47 m. The half widths are only the scale.
+- Speed per lane per node: byte `node + 0x2C + slot`.
+- Measured on L4RA:
+  - 703 of the 899 B = 2 links sit before their route's end; the tails beyond total 21.7 km.
+  - Links B 2/4 never turn more than 150°, and none goes to the same route.
+  - So traffic drives only up to the first B 2 of its direction, and it never makes a U-turn.
+- Not read: what a car does where its path ends, the spawn rule, a lane byte of −1 under a car, and traffic lights.
 
 The game reorders signposts at load (`0x5E2BD0`, by `+0`). It remaps the node slots in the
 same pass and drops some signposts (`0x5E27D0`, `0x5D8860` lower `[0x883DB4]`). File order
