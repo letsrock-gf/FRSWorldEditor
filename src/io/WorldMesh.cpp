@@ -2031,7 +2031,7 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
                     L" has a material a new texture can be copied from";
             return 0;
         }
-        const std::string name = NewTextureName(world, wanted);
+        const std::string name = NewTextureName(world, wanted, image, KeptTextureFolder(tracksFolder));
         const u32 hash = StringHash(name);
         const size_t extAt = image.find_last_of(L'.');
         const std::wstring kept = KeptTextureFolder(tracksFolder) + L"\\" +

@@ -326,7 +326,17 @@ const nfs::World::NewTexture* NewTextureOf(const nfs::World& world, u32 hash) {
     return nullptr;
 }
 
-std::string NewTextureName(const nfs::World& world, const std::string& wanted) {
+// Whether two files hold the same bytes.
+static bool SameBytes(const std::wstring& a, const std::wstring& b) {
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    if (!x || !y) return false;
+    const std::vector<char> left((std::istreambuf_iterator<char>(x)), std::istreambuf_iterator<char>());
+    const std::vector<char> right((std::istreambuf_iterator<char>(y)), std::istreambuf_iterator<char>());
+    return left == right;
+}
+
+std::string NewTextureName(const nfs::World& world, const std::string& wanted, const std::wstring& image,
+                           const std::wstring& keptFolder) {
     std::string base = "FRS_";
     size_t from = 0;
     if (wanted.size() > 4 && ::_strnicmp(wanted.c_str(), "FRS_", 4) == 0) from = 4;
@@ -335,12 +345,24 @@ std::string NewTextureName(const nfs::World& world, const std::string& wanted) {
         const bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
         base.push_back(plain ? (char)::toupper((unsigned char)c) : '_');
     }
-    if (base.size() > 31) base.resize(31);
+    // A long name keeps its start and ends in the hash of all of it: cut at 31, the textures of one
+    // source folder (worldassets_hashtag__playergarage__...) all took one name and so one image.
+    if (base.size() > 31) {
+        char tail[10];
+        std::snprintf(tail, sizeof tail, "_%08X", NameHash(base));
+        base = base.substr(0, 22) + tail;
+    }
     std::string name = base;
     for (int n = 2;; ++n) {
         const u32 hash = NameHash(name);
         const nfs::World::NewTexture* mine = NewTextureOf(world, hash);
-        if (mine ? mine->name == name : !world.FindTexture(hash)) return name;
+        // A texture made before under this name is this one only when it holds this very image: another
+        // image with the same file name (Image_0.png of two models) gets a number.
+        // ponytail: a repainted image is a new texture too, the old one stays in the packs; tell them
+        // apart by model if the packs fill up.
+        if (mine ? mine->name == name && (image.empty() || SameBytes(keptFolder + L"\\" + mine->file, image))
+                 : !world.FindTexture(hash))
+            return name;
         const std::string number = "_" + std::to_string(n);
         name = base.substr(0, 31 - number.size()) + number;
     }

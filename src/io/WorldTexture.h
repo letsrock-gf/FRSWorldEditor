@@ -40,8 +40,12 @@ bool ResizeTextures(const nfs::LoadedSection& loaded, std::vector<u8>& bytes, st
 
 // A name the game can take for an image or material brought in: FRS_ and the
 // name in upper case, A-Z 0-9 _ only, at most 31 characters, and not the name
-// of a texture the game has (a number is added).
-std::string NewTextureName(const nfs::World& world, const std::string& wanted);
+// of a texture the game has (a number is added). A longer name keeps 22
+// characters and ends in the hash of the whole name. With `image`, a texture
+// the editor made before under the name is taken again only when its kept
+// file in `keptFolder` holds the same bytes; another image gets a number.
+std::string NewTextureName(const nfs::World& world, const std::string& wanted, const std::wstring& image = {},
+                           const std::wstring& keptFolder = {});
 
 // The texture sections whose pack holds `like`.
 std::vector<const nfs::LoadedSection*> TextureHosts(const nfs::World& world, u32 like);
