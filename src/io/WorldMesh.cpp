@@ -166,6 +166,8 @@ struct EditVertex {
     u32  color = 0xFFFFFFFFu;
     bool hasTangent = false;   // a new model's, from its own UVs
     Vec3 tangent;
+    // The tangent's w, the bitangent's sign (+1 / -1) from the UVs' handedness; 0 keeps the shipped vertex's.
+    float handedness = 0.0f;
 };
 
 struct MeshEdit {
@@ -274,6 +276,7 @@ void Encode(u8* out, const u8* shipped, const Layout& layout, const EditVertex& 
             Write<i16>(bytes + layout.tangent + 2, PackUnit(tangent.y));
             Write<i16>(bytes + layout.tangent + 4, PackUnit(tangent.z));
         }
+        if (v.handedness != 0.0f) Write<i16>(bytes + layout.tangent + 6, PackUnit(v.handedness));
     }
     Write<float>(bytes + layout.uv, v.uv.x);
     Write<float>(bytes + layout.uv + 4, v.uv.y);
@@ -721,13 +724,21 @@ struct Donor {
     std::array<u32, 5> slots{};   // the texture each slot names; 0 where 0xFF
     Layout layout{};
     u32 effect = 0;
+    bool mapped = false;   // a WorldNormalMap material given its own normal / specular maps: every slot is written
 };
 
-bool FindDonorIn(const nfs::World& world, const std::vector<u32>& models, u32 texture, Donor& out) {
+// With `effect`, only a material of that effect, and `texture` 0 takes one drawing with any texture.
+constexpr u32 kAnyEffect = 0xFFFFFFFFu;
+constexpr u32 kEffectNormalMap = 2;   // WorldNormalMap: slots 0 diffuse, 1 normal, 3 specular
+bool FindDonorIn(const nfs::World& world, const std::vector<u32>& models, u32 texture, Donor& out,
+                 u32 wantEffect = kAnyEffect) {
     for (const u32 hash : models) {
         const nfs::SolidObject* model = world.FindModel(hash);
-        if (!model || std::find(model->textureHashes.begin(), model->textureHashes.end(), texture) ==
-                          model->textureHashes.end())
+        if (!model || (texture && std::find(model->textureHashes.begin(), model->textureHashes.end(), texture) ==
+                                      model->textureHashes.end()))
+            continue;
+        if (wantEffect != kAnyEffect && std::none_of(model->materials.begin(), model->materials.end(),
+                                                     [&](const nfs::SolidMaterial& m) { return m.flags == wantEffect; }))
             continue;
         Shipped shipped;
         std::wstring ignored;
@@ -759,7 +770,8 @@ bool FindDonorIn(const nfs::World& world, const std::vector<u32>& models, u32 te
             if (m > 0 && effect != Read<u32>(entry - kMatSize + kMatEffect)) { ++run; inRun = 0; }
             const u32 vertices = Read<u32>(entry + kMatVertices);
             Layout layout;
-            const bool usable = entry[kMatSlots] != 0xFF && list(entry[kMatSlots]) == texture && vertices > 0 &&
+            const bool usable = entry[kMatSlots] != 0xFF && (!texture || list(entry[kMatSlots]) == texture) &&
+                                (wantEffect == kAnyEffect || effect == wantEffect) && vertices > 0 &&
                                 LayoutFor(effect, layout) && run < buffers.size() &&
                                 (inRun + 1) * layout.stride <= buffers[run]->payload.size();
             if (usable) {
@@ -826,6 +838,37 @@ bool FindDonorAnywhere(const nfs::World& world, u32 texture, Donor& out) {
     users.erase(std::unique(users.begin(), users.end()), users.end());
     *have = FindDonorIn(world, users, texture, out);
     if (*have) *kept = out;
+    return *have;
+}
+
+// A WorldNormalMap material (effect 2, stride 44 with tangents) for a new material with a normal or specular
+// map: one a model of the section draws, else the first of the region in hash order. Its slots are the new
+// material's own (BuildNewNode); what is taken is the record, the shader name and the vertex layout.
+bool FindNormalMapDonor(const nfs::World& world, const nfs::LoadedSection& target, Donor& out) {
+    bool* have = nullptr;
+    Donor* kept = nullptr;
+    if (DonorKnown(world, target.info ? target.info->number : kAnywhere - 1, 0, out, &have, &kept)) {
+        if (*have) return true;
+    } else {
+        *have = FindDonorIn(world, LoadedWith(target), 0, out, kEffectNormalMap);
+        if (*have) {
+            *kept = out;
+            LOG_INFO("WorldNormalMap material for section %s: model %08X's",
+                     target.info ? target.info->name.c_str() : "?", out.model);
+            return true;
+        }
+    }
+    if (DonorKnown(world, kAnywhere, 0, out, &have, &kept)) return *have;
+    std::vector<u32> all;
+    for (const nfs::SolidObject* model : world.AllModels())
+        if (model) all.push_back(model->hash);
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    *have = FindDonorIn(world, all, 0, out, kEffectNormalMap);
+    if (*have) *kept = out;
+    if (*have)
+        LOG_INFO("WorldNormalMap material: none in section %s, model %08X's taken",
+                 target.info ? target.info->name.c_str() : "?", out.model);
     return *have;
 }
 
@@ -1056,16 +1099,36 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
         std::vector<EditVertex> vertices;
         std::vector<u16> indices;
     };
-    std::map<u32, Donor> donors;
+    std::map<std::array<u32, 3>, Donor> donors;   // by diffuse, normal map, specular map
     std::vector<Part> parts;
     for (const ObjFaceGroup& group : mesh.groups) {
         if (group.indexCount < 3) continue;
-        unsigned texture = 0;
+        unsigned texture = 0, normal = 0, specular = 0;
         if (std::sscanf(group.material.c_str(), "tex_%8x", &texture) != 1) {
             why = L"the kept mesh names material " + Widen(group.material) + L", not tex_<hash>";
             return false;
         }
-        auto found = donors.find(texture);
+        // "tex_<diffuse> nrm_<normal map> spc_<specular map>" (keepNew): a WorldNormalMap material.
+        if (const size_t at = group.material.find(" nrm_"); at != std::string::npos)
+            std::sscanf(group.material.c_str() + at, " nrm_%8x", &normal);
+        if (const size_t at = group.material.find(" spc_"); at != std::string::npos)
+            std::sscanf(group.material.c_str() + at, " spc_%8x", &specular);
+        std::array<u32, 3> key{ texture, normal, specular };
+        auto found = donors.find(key);
+        if (found == donors.end() && normal) {
+            Donor donor;
+            if (FindNormalMapDonor(world, *target, donor)) {
+                donor.slots = { texture, normal, texture, specular ? specular : texture, texture };
+                donor.mapped = true;
+                found = donors.emplace(key, std::move(donor)).first;
+            } else {
+                LOG_WARN("new model %s: no WorldNormalMap material (effect 2) in section %s or the region to copy: "
+                         "material %s drawn with its diffuse only", name.c_str(), target->info->name.c_str(),
+                         group.material.c_str());
+                key = { texture, 0, 0 };
+                found = donors.find(key);
+            }
+        }
         if (found == donors.end()) {
             // A new texture's material is the one of the game texture it copies.
             const nfs::World::NewTexture* made = NewTextureOf(world, texture);
@@ -1099,7 +1162,7 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
                 return false;
             }
             donor.slots[0] = texture;
-            found = donors.emplace(texture, std::move(donor)).first;
+            found = donors.emplace(key, std::move(donor)).first;
         }
         Part part;
         part.donor = &found->second;
@@ -1120,8 +1183,14 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
         part.indices.resize(part.indices.size() / 3 * 3);
 
         // Normals the OBJ left out come from the faces; tangents always do,
-        // from the UVs (u's direction across each triangle).
-        std::vector<Vec3> faceNormal(part.vertices.size()), tangent(part.vertices.size());
+        // from the UVs (u's direction across each triangle). A normal-mapped
+        // material also takes each vertex's handedness: whether v's direction
+        // (D3D, down the image) is cross(normal, tangent) or its opposite, as
+        // the game's shader builds the bitangent (cross(N, T) * T.w).
+        // ponytail: a vertex shared by triangles of both handednesses (a mirrored UV island meeting its
+        // other half at one vertex) averages them; split such vertices if seams show.
+        std::vector<Vec3> faceNormal(part.vertices.size()), tangent(part.vertices.size()),
+            bitangent(part.vertices.size());
         for (size_t i = 0; i + 2 < part.indices.size(); i += 3) {
             EditVertex& a = part.vertices[part.indices[i]];
             EditVertex& b = part.vertices[part.indices[i + 1]];
@@ -1131,15 +1200,19 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
             const float du1 = b.uv.x - a.uv.x, dv1 = b.uv.y - a.uv.y, du2 = c.uv.x - a.uv.x, dv2 = c.uv.y - a.uv.y;
             const float det = du1 * dv2 - du2 * dv1;
             const Vec3 t = std::fabs(det) > 1e-12f ? (e1 * dv2 - e2 * dv1) * (1.0f / det) : Vec3{};
+            const Vec3 s = std::fabs(det) > 1e-12f ? (e2 * du1 - e1 * du2) * (1.0f / det) : Vec3{};
             for (u16 k : { part.indices[i], part.indices[i + 1], part.indices[i + 2] }) {
                 faceNormal[k] = faceNormal[k] + n;
                 tangent[k] = tangent[k] + t;
+                bitangent[k] = bitangent[k] + s;
             }
         }
         for (size_t v = 0; v < part.vertices.size(); ++v) {
             EditVertex& vertex = part.vertices[v];
             if (Length(vertex.normal) < 1e-6f && Length(faceNormal[v]) > 1e-12f) vertex.normal = Normalize(faceNormal[v]);
             if (Length(tangent[v]) > 1e-12f) { vertex.hasTangent = true; vertex.tangent = Normalize(tangent[v]); }
+            if (part.donor->mapped)
+                vertex.handedness = Dot(Cross(vertex.normal, tangent[v]), bitangent[v]) < 0.0f ? -1.0f : 1.0f;
         }
         if (!part.indices.empty()) parts.push_back(std::move(part));
     }
@@ -1180,7 +1253,7 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
         }
         std::vector<u8> material = donor.material;
         for (size_t s = 0; s < 5; ++s)
-            if (material[kMatSlots + s] != 0xFF) material[kMatSlots + s] = textureSlot(donor.slots[s]);
+            if (material[kMatSlots + s] != 0xFF || donor.mapped) material[kMatSlots + s] = textureSlot(donor.slots[s]);
         if (textures.size() > 255) { why = L"it draws with more than 255 textures"; return false; }
         Write<u32>(material.data() + 0x0C, 0);   // the game puts its shader here
         WriteVec3(material.data() + kMatMin, box.min);
@@ -1496,6 +1569,8 @@ bool StageWorldMesh(nfs::World& world, u32 hash, const std::wstring& keptPath, s
                 model.indices      = fresh.indices;
                 model.materials    = fresh.materials;
                 model.textureHashes = fresh.textureHashes;
+                model.colors1      = fresh.colors1;
+                model.tangents     = fresh.tangents;
                 model.bounds       = fresh.bounds;
                 model.hasNormals   = fresh.hasNormals;
                 model.vertexStride = fresh.vertexStride;
@@ -1544,6 +1619,13 @@ std::vector<u32> NewTexturesInUse(const nfs::World& world) {
                 if (group.indexCount && std::sscanf(group.material.c_str(), "tex_%8x", &hash) == 1 &&
                     NewTextureOf(world, hash))
                     used.push_back(hash);
+                // Its normal and specular maps (BuildNewNode), when it has them.
+                for (const char* map : { " nrm_", " spc_" }) {
+                    const size_t at = group.material.find(map);
+                    if (group.indexCount && at != std::string::npos &&
+                        std::sscanf(group.material.c_str() + at + 5, "%8x", &hash) == 1 && NewTextureOf(world, hash))
+                        used.push_back(hash);
+                }
             }
     }
     std::sort(used.begin(), used.end());
@@ -2002,8 +2084,10 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
     std::unordered_set<std::string> tgaMaterials;
     std::unordered_map<std::string, std::wstring> imageFiles;
     std::unordered_map<std::string, u32> diffuse;
-    ReadObjMaterials(objPath, materialImages, &tgaMaterials, &imageFiles, &diffuse);
+    std::unordered_map<std::string, std::wstring> normalFiles, specularFiles;
+    ReadObjMaterials(objPath, materialImages, &tgaMaterials, &imageFiles, &diffuse, &normalFiles, &specularFiles);
     std::map<std::string, u32> madeHere;   // material -> new texture, once per import
+    std::map<std::pair<std::string, MapRole>, u32> mapsHere;   // (material, role) -> its map's new texture
     const auto exists = [](const std::wstring& path) {
         return !path.empty() && ::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
     };
@@ -2052,6 +2136,77 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
         madeHere[material] = hash;
         return hash;
     };
+    // A material's normal or specular map as a new texture of its own (io/TextureImport.h MapRole): DXT1,
+    // beside a texture without alpha the section draws with. No `image`: a flat normal (128, 128, 255), for a
+    // material with a specular map and no normal map. 0, with `error`, when it cannot be made.
+    const auto mapTexture = [&](const std::string& material, const std::wstring& image, MapRole role,
+                                const nfs::LoadedSection& section, std::wstring& error) -> u32 {
+        const auto key = std::make_pair(image.empty() ? std::string() : material, role);
+        if (const auto made = mapsHere.find(key); made != mapsHere.end()) return made->second;
+        const u32 like = PickLikeTexture(world, section, false);
+        if (!like) {
+            error = L"no model of section " + Widen(section.info->name) + L" has a material a new texture can be copied from";
+            return 0;
+        }
+        const std::wstring folder = KeptTextureFolder(tracksFolder);
+        const size_t slash = image.find_last_of(L"\\/"), extAt = image.find_last_of(L'.');
+        std::string wanted = "FLAT_NORMAL";
+        if (!image.empty()) {
+            wanted.clear();
+            const size_t from = slash == std::wstring::npos ? 0 : slash + 1;
+            for (size_t i = from; i < (extAt == std::wstring::npos || extAt < from ? image.size() : extAt); ++i)
+                wanted.push_back(image[i] < 128 ? (char)image[i] : '_');
+        }
+        std::string name = NewTextureName(world, wanted, image, folder);
+        // The same image made before in another role (as a diffuse) is not this texture.
+        for (const nfs::World::NewTexture* had = NewTextureOf(world, StringHash(name));
+             had && KeptImageRole(had->file) != role; had = NewTextureOf(world, StringHash(name)))
+            name = NewTextureName(world, wanted += role == MapRole::Normal ? "_N" : "_S", image, folder);
+        const u32 hash = StringHash(name);
+        const std::wstring kept = folder + L"\\" +
+            KeptName(role == MapRole::Normal ? L"NRM_" : L"SPC_", hash,
+                     image.empty() ? L".bmp" : extAt == std::wstring::npos ? L".png" : image.substr(extAt).c_str());
+        if (image.empty() ? !WriteColourBmp(kept, 0xFF8080FFu) : !::CopyFileW(image.c_str(), kept.c_str(), FALSE)) {
+            error = L"could not write " + kept;
+            return 0;
+        }
+        if (!StageNewWorldTexture(world, name, like, kept, error)) return 0;
+        LOG_INFO("import: material '%s' -> new %s map %s %08X from %S", material.c_str(),
+                 role == MapRole::Normal ? "normal" : "specular", name.c_str(), hash,
+                 image.empty() ? L"a flat normal" : image.c_str());
+        mapsHere[key] = hash;
+        return hash;
+    };
+    // " nrm_<hash>[ spc_<hash>]" for a material with a normal and/or specular map (its usemtl after the
+    // diffuse, read by BuildNewNode), empty for one with neither or when a map cannot be made (logged).
+    const auto mapsOf = [&](const std::string& material, const nfs::LoadedSection& section) -> std::string {
+        std::wstring normalImage, specularImage, error;
+        if (const auto at = normalFiles.find(material); at != normalFiles.end()) {
+            if (!exists(at->second))
+                LOG_WARN("import: material '%s': its normal map %S is not there: left out", material.c_str(), at->second.c_str());
+            else if (ImageIsGrey(at->second))
+                LOG_INFO("import: material '%s': map_Bump %S is grey (a height map, not a normal map): left out",
+                         material.c_str(), at->second.c_str());
+            else
+                normalImage = at->second;
+        }
+        if (const auto at = specularFiles.find(material); at != specularFiles.end()) {
+            if (exists(at->second)) specularImage = at->second;
+            else LOG_WARN("import: material '%s': its specular map %S is not there: left out", material.c_str(), at->second.c_str());
+        }
+        if (normalImage.empty() && specularImage.empty()) return {};
+        const u32 normal = mapTexture(material, normalImage, MapRole::Normal, section, error);
+        const u32 specular = normal && !specularImage.empty() ? mapTexture(material, specularImage, MapRole::Specular, section, error) : 0u;
+        if (!normal || (!specularImage.empty() && !specular)) {
+            LOG_WARN("import: material '%s': its maps could not be made (%S): drawn with its diffuse only", material.c_str(),
+                     error.c_str());
+            return {};
+        }
+        char text[32];
+        if (specular) std::snprintf(text, sizeof text, " nrm_%08X spc_%08X", normal, specular);
+        else std::snprintf(text, sizeof text, " nrm_%08X", normal);
+        return text;
+    };
 
     // `byHand`: a new model saved again from Blender (KeptByHand), which the
     // road bake then leaves as it is instead of building it again.
@@ -2065,6 +2220,31 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
                 error = L"material " + Widen(mesh.groups[g].material) + L": " + error;
                 return false;
             }
+        // Normal and specular maps after each diffuse. A material the editor exported (tex_<hash>, no maps in
+        // its MTL) keeps those the model's kept OBJ gave that diffuse.
+        std::map<u32, std::string> before;
+        {
+            std::wstring previous;
+            if (const nfs::World::NewModel* had = NewModelOf(world, hash)) previous = had->file;
+            for (const auto& replacement : world.meshReplacements)
+                if (replacement.hash == hash && WholeReplacement(replacement.file)) previous = replacement.file;
+            std::vector<ObjMesh> old;
+            std::wstring ignored;
+            if (!previous.empty() && ReadKeptObj(previous, old, ignored) && !old.empty())
+                for (const ObjFaceGroup& group : old.front().groups) {
+                    unsigned diffuseHash = 0;
+                    const size_t at = group.material.find(" nrm_");
+                    if (at != std::string::npos && std::sscanf(group.material.c_str(), "tex_%8x", &diffuseHash) == 1)
+                        before[diffuseHash] = group.material.substr(at);
+                }
+        }
+        std::vector<std::string> maps(mesh.groups.size());
+        for (size_t g = 0; g < mesh.groups.size(); ++g) {
+            if (!mesh.groups[g].indexCount) continue;
+            maps[g] = mapsOf(mesh.groups[g].material, section);
+            const auto kept = before.find(textures[g]);
+            if (maps[g].empty() && kept != before.end() && mesh.groups[g].material.rfind("tex_", 0) == 0) maps[g] = kept->second;
+        }
         // A save from Blender is named HAND_ so KeptByHand needs no file opened (8 ms each under the
         // virus scanner, hundreds of road pieces).
         kept = folder + L"\\" + KeptName(whole ? L"" : byHand ? L"HAND_" : L"NEW_", hash, whole ? L"_whole.obj" : L".obj");
@@ -2098,7 +2278,7 @@ bool ImportWorldMeshes(nfs::World& world, const std::wstring& tracksFolder, cons
         for (size_t g = 0; g < mesh.groups.size(); ++g) {
             const ObjFaceGroup& group = mesh.groups[g];
             if (!group.indexCount) continue;
-            std::fprintf(f, "usemtl tex_%08X\n", textures[g]);
+            std::fprintf(f, "usemtl tex_%08X%s\n", textures[g], maps[g].c_str());
             for (u32 i = group.firstIndex; i + 2 < group.firstIndex + group.indexCount; i += 3) {
                 const size_t a = mesh.indices[i] + 1u, b = mesh.indices[i + 1] + 1u, c = mesh.indices[i + 2] + 1u;
                 std::fprintf(f, "f %zu/%zu/%zu %zu/%zu/%zu %zu/%zu/%zu\n", a, a, a, b, b, b, c, c, c);

@@ -771,7 +771,8 @@ bool KeptImageSize(const std::wstring& image, u32& width, u32& height) {
 // files are still read, once each: what they hold goes into textures.cache. A kept image that was written
 // again is compressed again.
 bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, u32 mips, std::vector<u8>& pixels,
-                  std::wstring& error, const std::vector<u32>* alphaFrom, u32 alphaWidth, u32 alphaHeight, u32 alphaOf) {
+                  std::wstring& error, const std::vector<u32>* alphaFrom, u32 alphaWidth, u32 alphaHeight, u32 alphaOf,
+                  MapRole role) {
     namespace fs = std::filesystem;
     const fs::path source(image);
     u64 stamp[2] = {};
@@ -779,6 +780,8 @@ bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, 
     wchar_t tail[64];
     // With another texture's alpha (a replaced game texture keeps its own): kept under that texture's hash too.
     if (alphaFrom) ::swprintf_s(tail, L".%ux%u.%08X.%u.a%08X.bin", width, height, fourCc, mips, alphaOf);
+    else if (role != MapRole::Colour)
+        ::swprintf_s(tail, L".%ux%u.%08X.%u.%ls.bin", width, height, fourCc, mips, role == MapRole::Normal ? L"n" : L"s");
     else ::swprintf_s(tail, L".%ux%u.%08X.%u.bin", width, height, fourCc, mips);
     const std::wstring key = source.filename().wstring() + tail;
     KeptTextureFile* packed = nullptr;
@@ -810,7 +813,8 @@ bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, 
             }
         }
     }
-    if (!EncodeForSlot(image, width, height, fourCc, mips, pixels, error, alphaFrom, alphaWidth, alphaHeight)) return false;
+    if (!EncodeForSlot(image, width, height, fourCc, mips, pixels, error, alphaFrom, alphaWidth, alphaHeight, role))
+        return false;
     if (packed) {
         KeepRecord(*packed, key, stamp, width, height, pixels.data(), pixels.size());
     } else if (!failed) {
@@ -840,12 +844,15 @@ bool StageNewWorldTexture(nfs::World& world, const std::string& name, u32 like, 
     const u32 width = SideFor(imageWidth, cap), height = SideFor(imageHeight, cap);
     u32 mips = 1;
     while ((std::min(width, height) >> mips) >= 4) ++mips;
-    // The alpha is opacity only where the texture copied says so.
-    const bool alpha = (model->format == nfs::TextureFormat::Dxt5 || model->format == nfs::TextureFormat::Dxt3) &&
+    // The alpha is opacity only where the texture copied says so. A normal or specular map is always DXT1: the
+    // game reads xyz / red of it and takes the material's blend from the diffuse.
+    const MapRole role = KeptImageRole(keptFile);
+    const bool alpha = role == MapRole::Colour &&
+                       (model->format == nfs::TextureFormat::Dxt5 || model->format == nfs::TextureFormat::Dxt3) &&
                        nfs::AlphaIsOpacity(*model);
     const u32 fourCc = alpha ? kFourCcDxt5 : kFourCcDxt1;
     std::vector<u8> pixels;
-    if (!EncodeCached(keptFile, width, height, fourCc, mips, pixels, error)) return false;
+    if (!EncodeCached(keptFile, width, height, fourCc, mips, pixels, error, nullptr, 0, 0, 0, role)) return false;
 
     const u32 hash = NameHash(name);
     auto* entry = const_cast<nfs::World::NewTexture*>(NewTextureOf(world, hash));
@@ -881,10 +888,19 @@ bool StageNewWorldTexture(nfs::World& world, const std::string& name, u32 like, 
         for (auto& pack : section->texturePacks) pack->Remove(hash);
         if (section == hosts.front() && !section->texturePacks.empty()) section->texturePacks.front()->Add(shown);
     }
-    LOG_INFO("new texture %s %08X staged: %ux%u %s, %u levels, like %08X in %zu texture sections (first %s)",
+    LOG_INFO("new texture %s %08X staged: %ux%u %s, %u levels, like %08X in %zu texture sections (first %s)%s",
              name.c_str(), hash, width, height, alpha ? "DXT5" : "DXT1", mips, like, hosts.size(),
-             hosts.front()->info->name.c_str());
+             hosts.front()->info->name.c_str(),
+             role == MapRole::Normal ? ", normal map" : role == MapRole::Specular ? ", specular map" : "");
     return true;
+}
+
+MapRole KeptImageRole(const std::wstring& keptFile) {
+    const size_t slash = keptFile.find_last_of(L"\\/");
+    const std::wstring file = keptFile.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    if (file.compare(0, 4, L"NRM_") == 0) return MapRole::Normal;
+    if (file.compare(0, 4, L"SPC_") == 0) return MapRole::Specular;
+    return MapRole::Colour;
 }
 
 // The header (0x90 bytes, length byte, name) and the 32-byte format row of a shipped texture, from the first

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <fstream>
 #include <cstring>
+#include <cstdlib>
 
 namespace {
 
@@ -429,7 +430,7 @@ std::string Narrow(const std::wstring& text) {
 
 bool EncodeForSlot(const std::wstring& path, u32 width, u32 height, u32 fourcc, u32 mipCount,
                    std::vector<u8>& out, std::wstring& error, const std::vector<u32>* alphaFrom,
-                   u32 alphaWidth, u32 alphaHeight) {
+                   u32 alphaWidth, u32 alphaHeight, MapRole role) {
     constexpr u32 kDxt1 = 0x31545844, kDxt3 = 0x33545844, kDxt5 = 0x35545844;
     if (fourcc != kDxt1 && fourcc != kDxt3 && fourcc != kDxt5) {
         error = L"That texture is in a format the editor does not write.";
@@ -449,6 +450,16 @@ bool EncodeForSlot(const std::wstring& path, u32 width, u32 height, u32 fourcc, 
     }
     if (imageWidth != width || imageHeight != height)
         level = Resample(level, imageWidth, imageHeight, width, height);
+
+    // ponytail: the levels below are box-filtered like a colour image, not renormalised as normals.
+    if (role != MapRole::Colour) for (u32& pixel : level) {
+        const u32 r = (pixel >> 16) & 0xFF, g = (pixel >> 8) & 0xFF, b = pixel & 0xFF;
+        if (role == MapRole::Normal) pixel = 0xFF000000u | (r << 16) | ((255 - g) << 8) | b;
+        else if (role == MapRole::Specular) {
+            const u32 grey = (r * 299 + g * 587 + b * 114 + 500) / 1000;
+            pixel = 0xFF000000u | (grey << 16) | (grey << 8) | grey;
+        }
+    }
 
     // The picture's colours over the alpha the texture already had.
     if (alphaFrom) {
@@ -490,6 +501,22 @@ bool ImageHasAlpha(const std::wstring& path) {
     for (const u32 pixel : pixels)
         if ((pixel >> 24) < 250) return true;
     return false;
+}
+
+bool ImageIsGrey(const std::wstring& path) {
+    std::wstring suffix = path.substr(std::min(path.find_last_of(L'.'), path.size()));
+    for (wchar_t& c : suffix) c = (wchar_t)::towlower(c);
+    u32 width = 0, height = 0;
+    std::vector<u32> pixels;
+    if (!(suffix == L".tga" ? LoadTga(path, width, height, pixels) : LoadImage(path, width, height, pixels)) ||
+        pixels.empty())
+        return false;
+    size_t grey = 0;
+    for (const u32 pixel : pixels) {
+        const int r = (pixel >> 16) & 0xFF, g = (pixel >> 8) & 0xFF, b = pixel & 0xFF;
+        grey += std::abs(r - g) <= 2 && std::abs(g - b) <= 2 && std::abs(r - b) <= 2;
+    }
+    return grey * 100 >= pixels.size() * 99;
 }
 
 bool ImageSize(const std::wstring& path, u32& width, u32& height) {

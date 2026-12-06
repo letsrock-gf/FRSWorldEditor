@@ -42,6 +42,11 @@ struct NewTexture {
     bool            fromTga = false;
 };
 
+// What an image is to the game's WorldNormalMap material (effect 2): Colour as it is; Normal a tangent-space
+// normal map made in Blender (OpenGL, green up), stored with green inverted for the game's DirectX tangent
+// frame (+v down) and xyz in RGB; Specular the mask the shader reads from red, stored as grey (luminance).
+enum class MapRole { Colour, Normal, Specular };
+
 // Encodes an image for a texture slot that already exists: resampled to the
 // slot's size, in its format ('DXT1', 'DXT3' or 'DXT5'), with exactly its mip
 // levels, largest first. What replacing a texture in place needs: the bytes
@@ -51,10 +56,14 @@ struct NewTexture {
 // whose alpha is not opacity, which is saved without it.
 bool EncodeForSlot(const std::wstring& path, u32 width, u32 height, u32 fourcc, u32 mipCount,
                    std::vector<u8>& out, std::wstring& error, const std::vector<u32>* alphaFrom = nullptr,
-                   u32 alphaWidth = 0, u32 alphaHeight = 0);
+                   u32 alphaWidth = 0, u32 alphaHeight = 0, MapRole role = MapRole::Colour);
 
 // Whether an image the editor can read has any pixel that is not opaque.
 bool ImageHasAlpha(const std::wstring& path);
+
+// Whether an image is grey: red, green and blue within 2 of each other on at least 99% of its pixels (a
+// height map handed to map_Bump, not a normal map).
+bool ImageIsGrey(const std::wstring& path);
 
 // The size of an image file the editor can read.
 bool ImageSize(const std::wstring& path, u32& width, u32& height);

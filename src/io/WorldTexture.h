@@ -1,5 +1,6 @@
 #pragma once
 
+#include "io/TextureImport.h"
 #include "nfs/World.h"
 
 #include <string>
@@ -83,7 +84,13 @@ std::string TextureMotionLines(const std::vector<u32>& inUse);
 // levels (and `alphaOf`, the texture whose alpha `alphaFrom` is): an image not written since is not encoded again.
 bool EncodeCached(const std::wstring& image, u32 width, u32 height, u32 fourCc, u32 mips, std::vector<u8>& pixels,
                   std::wstring& error, const std::vector<u32>* alphaFrom = nullptr, u32 alphaWidth = 0,
-                  u32 alphaHeight = 0, u32 alphaOf = 0);
+                  u32 alphaHeight = 0, u32 alphaOf = 0, MapRole role = MapRole::Colour);
+
+// What a new texture's kept image is (io/TextureImport.h MapRole), by its file name: NRM_ a normal map, SPC_ a
+// specular map, anything else (NEW_, lists written before 06/12) a colour image. The name is what the edit list's
+// X line keeps, so the role comes back with it after Save and reopening.
+// ponytail: carried by the file name, not a field of its own, so the X line and nfs/World.h stay as they are.
+MapRole KeptImageRole(const std::wstring& keptFile);
 
 bool StageNewWorldTexture(nfs::World& world, const std::string& name, u32 like, const std::wstring& keptFile,
                           std::wstring& error);

@@ -157,7 +157,9 @@ bool ReadObjMaterials(const std::wstring& objPath,
                       std::unordered_map<std::string, std::string>& out,
                       std::unordered_set<std::string>* tgaMaterials,
                       std::unordered_map<std::string, std::wstring>* imageFiles,
-                      std::unordered_map<std::string, u32>* diffuse) {
+                      std::unordered_map<std::string, u32>* diffuse,
+                      std::unordered_map<std::string, std::wstring>* normalFiles,
+                      std::unordered_map<std::string, std::wstring>* specularFiles) {
     // Beside the model, under the same name. The OBJ does name its library in a
     // `mtllib` line, but every exporter that writes one writes it here, and
     // following the name would mean opening the OBJ a second time to read it.
@@ -215,6 +217,17 @@ bool ReadObjMaterials(const std::wstring& objPath,
                 out.emplace(current, image);
                 if (imageFiles) imageFiles->emplace(current, ResolveImage(mtlPath, path));
             }
+
+        } else if (!current.empty() && ((normalFiles && (keyword == "map_Bump" || keyword == "map_bump" ||
+                                                          keyword == "bump" || keyword == "norm" || keyword == "map_Kn")) ||
+                                        (specularFiles && keyword == "map_Ks"))) {
+            // Blender 5.1 writes `map_Bump -bm <strength> <file>` for an Image Texture through a Normal Map
+            // node into Normal, and `map_Ks <file>` for one wired into Specular IOR Level.
+            std::string rest;
+            std::getline(stream, rest);
+            const std::string path = PathFromMapLine(rest);
+            if (!path.empty())
+                (keyword == "map_Ks" ? specularFiles : normalFiles)->emplace(current, ResolveImage(mtlPath, path));
         }
     }
 

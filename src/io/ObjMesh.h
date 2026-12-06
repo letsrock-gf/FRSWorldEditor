@@ -70,7 +70,11 @@ bool ReadObjMaterials(const std::wstring& objPath,
                       // The image file itself, by material, resolved to a full path.
                       std::unordered_map<std::string, std::wstring>* imageFiles = nullptr,
                       // The material's Kd colour, as 0xAARRGGBB in sRGB.
-                      std::unordered_map<std::string, u32>* diffuse = nullptr);
+                      std::unordered_map<std::string, u32>* diffuse = nullptr,
+                      // Its normal map (map_Bump, bump, norm, map_Kn; options such as -bm skipped) and
+                      // specular map (map_Ks), resolved to full paths.
+                      std::unordered_map<std::string, std::wstring>* normalFiles = nullptr,
+                      std::unordered_map<std::string, std::wstring>* specularFiles = nullptr);
 
 bool ReadObjMeshes(const std::wstring& path, std::vector<ObjMesh>& out,
                    std::wstring& error);
