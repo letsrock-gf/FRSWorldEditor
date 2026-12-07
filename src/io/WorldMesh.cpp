@@ -730,6 +730,12 @@ struct Donor {
 // With `effect`, only a material of that effect, and `texture` 0 takes one drawing with any texture.
 constexpr u32 kAnyEffect = 0xFFFFFFFFu;
 constexpr u32 kEffectNormalMap = 2;   // WorldNormalMap: slots 0 diffuse, 1 normal, 3 specular
+// WorldFE, the garage's own material beside World and WorldPrelit (section A418 draws with effects 0, 4 and 7 alone).
+// A normal-mapped material came out washed white there in the game, 06/12: the region's WorldNormalMap (the dyno
+// room's tyres) and WorldFE with a normal slot (hoist, shelves, engine; its shader, IDI_WORLDFE_FX, takes specular
+// and reflection strength from the diffuse's alpha). So a section that draws with WorldFE gets plain materials.
+constexpr u32 kEffectFE = 7;
+constexpr u32 kEffectWater = 0xF;   // OCEAN_DamWater and the like: never an imported mesh's material
 bool FindDonorIn(const nfs::World& world, const std::vector<u32>& models, u32 texture, Donor& out,
                  u32 wantEffect = kAnyEffect) {
     for (const u32 hash : models) {
@@ -849,13 +855,22 @@ bool FindNormalMapDonor(const nfs::World& world, const nfs::LoadedSection& targe
     Donor* kept = nullptr;
     if (DonorKnown(world, target.info ? target.info->number : kAnywhere - 1, 0, out, &have, &kept)) {
         if (*have) return true;
+        if (kept->effect == kEffectFE) return false;   // the garage, found below
     } else {
-        *have = FindDonorIn(world, LoadedWith(target), 0, out, kEffectNormalMap);
+        const std::vector<u32> here = LoadedWith(target);
+        *have = FindDonorIn(world, here, 0, out, kEffectNormalMap);
         if (*have) {
             *kept = out;
-            LOG_INFO("WorldNormalMap material for section %s: model %08X's",
-                     target.info ? target.info->name.c_str() : "?", out.model);
+            LOG_INFO("WorldNormalMap material for section %s: model %08X's", target.info ? target.info->name.c_str() : "?",
+                     out.model);
             return true;
+        }
+        // The garage: no normal-mapped material there, the region's included. Kept as the section's answer.
+        if (Donor fe; FindDonorIn(world, here, 0, fe, kEffectFE)) {
+            *kept = fe;
+            LOG_INFO("section %s draws with WorldFE and no WorldNormalMap material: normal maps left out there",
+                     target.info ? target.info->name.c_str() : "?");
+            return false;
         }
     }
     if (DonorKnown(world, kAnywhere, 0, out, &have, &kept)) return *have;
@@ -922,7 +937,7 @@ bool WriteColourBmp(const std::wstring& path, u32 argb) {
 u32 PickLikeTexture(const nfs::World& world, const nfs::LoadedSection& target, bool alpha) {
     u32 best = 0;
     size_t bestSlots = 99;
-    bool bestFits = false;
+    bool bestFits = false, bestPlain = false;
     std::vector<u32> tried;
     for (const u32 hash : LoadedWith(target)) {
         const nfs::SolidObject* model = world.FindModel(hash);
@@ -941,10 +956,14 @@ u32 PickLikeTexture(const nfs::World& world, const nfs::LoadedSection& target, b
             Donor donor;
             if (!FindDonor(world, target, texture, donor)) continue;
             const size_t slots = (size_t)std::count_if(donor.slots.begin(), donor.slots.end(), [](u32 s) { return s != 0; });
-            if ((fits && !bestFits) || slots < bestSlots) {
+            // A World material (effect 0) before any other: the one-slot material of section A495 is the dam's
+            // water (OCEAN_DamWater, effect F), and 36 textures of props imported there copied it (06/12).
+            const bool plain = donor.effect == 0;
+            if ((fits && !bestFits) || (fits == bestFits && (plain && !bestPlain || (plain == bestPlain && slots < bestSlots)))) {
                 best = texture;
                 bestSlots = slots;
                 bestFits = fits;
+                bestPlain = plain;
             }
         }
     }
@@ -1122,9 +1141,8 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
                 donor.mapped = true;
                 found = donors.emplace(key, std::move(donor)).first;
             } else {
-                LOG_WARN("new model %s: no WorldNormalMap material (effect 2) in section %s or the region to copy: "
-                         "material %s drawn with its diffuse only", name.c_str(), target->info->name.c_str(),
-                         group.material.c_str());
+                LOG_INFO("new model %s: no normal-mapped material for section %s: material %s drawn with its diffuse "
+                         "only", name.c_str(), target->info->name.c_str(), group.material.c_str());
                 key = { texture, 0, 0 };
                 found = donors.find(key);
             }
@@ -1142,6 +1160,14 @@ bool BuildNewNode(const nfs::World& world, const nfs::World::NewModel& entry, co
             // scripted list spreading many models over sections): the material
             // of any shipped model that draws with `like` first.
             if (!have && made) have = FindDonorAnywhere(world, made->like, donor);
+            // A new image that copied the water's material (PickLikeTexture before 06/12): a material of the
+            // section itself instead.
+            if (have && made && donor.effect == kEffectWater) {
+                const nfs::Texture* game = world.FindTexture(made->like);
+                Donor other;
+                const u32 like = PickLikeTexture(world, *target, game && nfs::AlphaIsOpacity(*game));
+                if (like && FindDonor(world, *target, like, other) && other.effect != kEffectWater) donor = std::move(other);
+            }
             if (!have && !made) {
                 // A game texture no model of the section draws with (the road
                 // bake's): the material a shipped model elsewhere draws it
