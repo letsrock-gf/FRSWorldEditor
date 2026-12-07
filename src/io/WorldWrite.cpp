@@ -1522,35 +1522,31 @@ std::vector<u32> StreamedParts(const std::vector<u8>& bytes) {
     return ends;
 }
 
-// How much of a texture section's first part is not a texture pack's pixels:
-// what stays in memory once the pixels have gone to the video card. The third
-// word of the section's table entry is this size, made up to an alignment
-// (tools/nfsw/table_third.py: never under it by more than 128, never over by
-// more than 732, on all 3034 shipped entries).
-size_t ResidentBytes(const u8* data, size_t size) {
-    const auto children = [&](size_t begin, size_t end, u32 wanted, size_t& from, size_t& to) {
-        for (size_t at = begin; at + 8 <= end;) {
-            const size_t next = at + 8 + Read<u32>(data + at + 4);
-            if (next > end) break;
-            if (Read<u32>(data + at) == wanted) { from = at; to = next; return true; }
-            at = next;
-        }
-        return false;
-    };
-    size_t last = 0, pixels = 0;
-    for (size_t at = 0; at + 8 <= size;) {
+// The third word of a texture section's table entry, exactly: the bytes the game copies out of the file into the
+// block it keeps (nfsw.exe 0x615AF0, mode 0, called by 0x625770 on a block of this word's size, with no check).
+// Every chunk but the pixel ones (0xB3320000, 0xB3300011) is copied, filler chunks too, each first brought to the
+// place it has in the file modulo 128 (a gap of 1..8 becomes that plus 128). The same on all 3136 shipped texture
+// sections (06/12). An estimate under it overruns the block: a model replaced whole in V427's file left a larger
+// filler chunk an estimate did not count, 0x400 bytes over, and the game died loading it
+// (nfsw.exe+0x34B5B0 / +0x21CC1D).
+size_t ResidentExact(const u8* data, size_t begin, size_t end, size_t out) {
+    for (size_t at = begin; at + 8 <= end;) {
         const u32 id = Read<u32>(data + at);
-        const size_t end = at + 8 + Read<u32>(data + at + 4);
-        if (end > size || id == nfs::kChunkWorldStreamMips) break;
-        if (id != 0) last = end;
-        size_t block = 0, blockEnd = 0, chunk = 0, chunkEnd = 0;
-        if (id == nfs::kChunkTexturePack &&
-            children(at + 8, end, nfs::kChunkTpkDataBlock, block, blockEnd) &&
-            children(block + 8, blockEnd, nfs::kChunkTpkPixelData, chunk, chunkEnd))
-            pixels += chunkEnd - chunk;
-        at = end;
+        const size_t length = Read<u32>(data + at + 4);
+        if (at + 8 + length > end) break;
+        if (id != nfs::kChunkTpkDataBlock && id != nfs::kChunkWorldStreamMips) {
+            size_t gap = (at - out) & 0x7F;
+            if (gap != 0 && gap < 9) gap += 0x80;
+            out += gap;
+            if (!(id & 0x80000000u)) {
+                out += 8 + length;
+            } else if (const size_t inner = ResidentExact(data, at + 8, at + 8 + length, out + 8); inner != out + 8) {
+                out = inner;
+            }
+        }
+        at += 8 + length;
     }
-    return last - std::min(last, pixels);
+    return out;
 }
 
 } // namespace
@@ -1795,9 +1791,8 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                 // By how much what stays in memory grew: placed objects, an
                 // edited model, collision. Made up to 128 like the word it is
                 // added to; a part that shrank keeps the room it had.
-                const size_t now = ResidentBytes(bytes.data(), bytes.size());
-                const size_t was = ResidentBytes(shipped.data, shipped.size);
-                const u32 resident = parts.empty() || now <= was ? 0u : (u32)((now - was + 127) & ~(size_t)127);
+                // A texture section (parts): the word itself, as the game measures the new file.
+                const u32 resident = parts.empty() ? 0u : (u32)ResidentExact(bytes.data(), 0, bytes.size(), 0);
                 grownSections.push_back({ loaded->info->id, (u32)(bytes.size() - shipped.size),
                                           std::move(parts), resident });
             }
@@ -1958,7 +1953,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
     //     the four packs. The game reads the larger levels by these, so one
     //     that is off shows the level as noise from close by. The third word
     //     is the same in all five: the size of what is not texture pixels in
-    //     the first part (ResidentBytes). Larger pixels leave it as it is;
+    //     the first part (ResidentExact). Larger pixels leave it as it is;
     //     anything else that grows -- STREAML5RA_25000.BUN holds the map's
     //     collision -- raises it by as much, or the game crashes loading the
     //     file (nfsw.exe+0x34B5B0, seen 2026-11-14 with 0x3800 bytes of
@@ -2037,8 +2032,7 @@ bool WriteWorldEdits(nfs::World& world, const std::wstring& tracksFolder, WorldW
                         u8* at = layout.data() + entry + 0x60 + 12 * part;
                         std::memcpy(at, &grown.parts[part], 4);
                         std::memcpy(at + 4, &grown.parts[part], 4);
-                        const u32 third = Read<u32>(at + 8) + grown.resident;
-                        std::memcpy(at + 8, &third, 4);
+                        std::memcpy(at + 8, &grown.resident, 4);
                     }
                     if (!grown.parts.empty()) continue;
                     for (size_t field : { (size_t)0x60, (size_t)0x64, (size_t)0x68 }) {
