@@ -1036,6 +1036,11 @@ bool WriteNewTextures(const nfs::World& world, const nfs::LoadedSection& loaded,
         WriteVecU32(entry.header, 0x2C, PowerOf(texture->height));
         if (texture->header.empty()) {
             entry.header[0x30] = texture->fourCc == kFourCcDxt5 ? 0x26 : 0x22;   // as every DXT1 / DXT5 shipped
+            // Repeats both ways (nfsw.exe 0x7AD440: bit 0 wraps U, bit 1 wraps V, clear = clamp; 3 on 4212 of the
+            // 5279 shipped). The copied texture's byte made a new one clamp where that one does: beside TRIM_G
+            // (0) the dyno room's floor, walls and rollers, drawn with UVs from -2 to 6, were its edge texels
+            // pulled into streaks in the game, while the view repeats every texture (07/12).
+            entry.header[0x32] = 3;
             // The scroll the list gives it, else none (TextureScroll in the header).
             const TextureScroll scroll = NewTextureScroll(texture->hash);
             entry.header[0x35] = scroll.type;
