@@ -904,6 +904,54 @@ static bool HasModelToBuildFrom(const LoadedSection& section) {
 }
 
 size_t World::SectionForPlacement(const Vec3& point) const {
+    // A place of its own first: a section that is the only scenery of the one zone list naming it (A418, the
+    // safehouse garage, in list 18 beside its texture sections) is loaded by the game's screens, not by where the
+    // car is, and the zones of the map around it never load it. What is put inside what it holds is its: 50 props
+    // placed in the dyno room under the garage went to A495, the map's section there, and were not in the game
+    // (06/12).
+    // ponytail: the box of the section's own scenery, 10 m wider; a room added far outside it needs a first
+    // placement by hand (a P line), as the dyno room's was.
+    {
+        static const World* of = nullptr;
+        static size_t count = 0;
+        static std::vector<std::pair<size_t, Aabb>> places;
+        if (of != this || count != loaded_.size()) {
+            of = this;
+            count = loaded_.size();
+            places.clear();
+            std::map<u32, bool> scenery;   // section number -> holds scenery (not textures, not collision)
+            for (const Section& s : table_.Sections())
+                scenery[s.number] = !s.name.empty() && (s.name[0] < 'U' || s.name[0] > 'Z');
+            std::map<u32, int> lists, alone;   // scenery section -> lists naming it, and those where it is the only one
+            for (const auto& [zone, list] : preculler_.Lists()) {
+                std::vector<u32> here;
+                for (const u32 n : list)
+                    if (const auto at = scenery.find(n); at != scenery.end() && at->second) here.push_back(n);
+                for (const u32 n : here) ++lists[n];
+                if (here.size() == 1) ++alone[here.front()];
+            }
+            for (size_t i = 0; i < loaded_.size(); ++i) {
+                const LoadedSection& candidate = *loaded_[i];
+                if (!candidate.info || IsLibrary(candidate) || !HasModelToBuildFrom(candidate)) continue;
+                const u32 number = candidate.info->number;
+                if (lists[number] != 1 || alone[number] != 1) continue;
+                Aabb held;
+                for (const SceneryInstance& instance : candidate.scenery.instances) held.Add(instance.worldBounds);
+                for (const auto& placed : candidate.placements) {
+                    const Mat4& t = placed.instance.transform;
+                    held.Add(Vec3{ t.m[3][0], t.m[3][1], t.m[3][2] });
+                }
+                if (!held.Valid()) continue;
+                held.min = held.min - Vec3{ 10.0f, 10.0f, 10.0f };
+                held.max = held.max + Vec3{ 10.0f, 10.0f, 10.0f };
+                places.push_back({ i, held });
+            }
+        }
+        for (const auto& [index, held] : places)
+            if (point.x >= held.min.x && point.x <= held.max.x && point.y >= held.min.y && point.y <= held.max.y &&
+                point.z >= held.min.z && point.z <= held.max.z)
+                return index;
+    }
     // The game draws a section only where a zone lists it: when a zone claims the point, only the sections it
     // loads there count. Without that, a placement moved into an added area (sections 1900.. all share the centre
     // -3418,-552) went to B472, the nearest centre, which zone 1102 never loads: not drawn in game (23/11).
