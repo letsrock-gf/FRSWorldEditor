@@ -49,7 +49,8 @@ Save refuses while `nfsw.exe` runs: the game holds the map's files open.
   placements.
 - Collision: all 747 packs of `STREAML5RA_25000.BUN`, ground triangles and wall
   barriers.
-- Visibility outlines and animated scenery, view only.
+- Visibility outlines, view only, and animated scenery, played in the view as
+  `nfsw.exe` plays it.
 - Game look: a reader for the `timeofdaylighting` and `sunandsky` classes of
   `GLOBAL\attributes.bin`.
 
@@ -65,7 +66,7 @@ Save refuses while `nfsw.exe` runs: the game holds the map's files open.
 | New model, new texture | Added to the section's solid list and to the texture section its materials need. New textures are named `FRS_<name>`. |
 | Collision: delete, add, move, change surface | Articles are written again inside their pack. Walls are barrier records, one per side. Ground that no collision box holds makes the nearest box grow. |
 | Raised ground over a road (a speed bump) | The road under it is cut out, so the wheel does not jump between the two. |
-| Roads > Bake | The road becomes new models (built with the material a shipped road draws the same texture with; the texture is copied into the section that needs it), its collision new polygons named asphalt, concrete or grass, its street lights placed objects. All of it is lines of the edit list: Ctrl+Z takes the bake back, Roads > Remove baked roads takes it out and keeps the ground fitted under it. Traffic and GPS are not written (see Limitations). |
+| Roads > Bake | The road becomes new models (built with the material a shipped road draws the same texture with; the texture is copied into the section that needs it), its collision new polygons named asphalt, concrete or grass, its street lights placed objects. All of it is lines of the edit list: Ctrl+Z takes the bake back, Roads > Remove baked roads takes it out and keeps the ground fitted under it. The roads also go into the game's road graph (see Limitations). |
 
 ### Editor
 
@@ -98,7 +99,9 @@ file formats (`*_stats.py`, `col_check.py`, `table_*.py`), scripted editor runs
 `L5RA.BUN`. The scripts find the repository from their own place and read the
 game from the folder in `FRS_GAME_FOLDER` (`tools/nfsw/game.ps1`); the editor
 runs they start come from a build tree named in each script (`build-test` for
-most). The layouts were measured on every shipped file and matched
+most). Scripts that may take a lock on the game read its script from
+`FRS_GAME_LOCK`, and `test_roadgraph_live.ps1` starts the game with the
+command in `FRS_GAME_LAUNCH`. The layouts were measured on every shipped file and matched
 against the loaders in `nfsw.exe`; the comments at the top of
 `src/io/WorldWrite.h`, `WorldPlace.h`, `WorldTexture.h`, `WorldMesh.h` and
 `src/nfs/WorldCollision.cpp` give the offsets and the addresses.
@@ -151,7 +154,8 @@ has only scripted checks.
   edited and new models, new textures, walls after the one-side fix, key `I`,
   the grown `L5RA.BUN` (bar the baked road below).
 - **Confirmed in game:** one baked road (21 Nov 2026, author's map): drivable,
-  map loaded along it. Traffic and GPS on it do not exist (see Limitations).
+  map loaded along it. That bake wrote no road graph; see Limitations for
+  the one written now.
 - **Not tried:** the package on a machine other than the author's.
 
 One known way to break the game: a section that grows while its entry in the
@@ -165,10 +169,15 @@ the entry, and `verify_table.py` checks it.
   `4c32936debffcbdc208d39502b79a56f`). The setup says so when yours is another
   build; no other build was checked.
 - **Roads > Bake on NFS World** writes the road meshes, their collision and
-  the street furniture the map has models for, but **not traffic and GPS
-  routes**: NFS World keeps no `ROUTES<region>` folder, and where its road
-  graph lives has not been read yet. The lights and flares the bake makes for
-  Underground 2 are not written either. Road textures named after
+  the street furniture the map has models for, and adds its roads to the
+  game's road graph (`L5RA.BUN` chunk 0x3B800, edit list `G` lines), joined
+  to the game's roads within 30 m, for traffic and GPS. In the game (2 Dec
+  2026) the game loaded such a graph and ran without a crash, but **no
+  traffic car or GPS route was seen on a new road yet**. "Traffic: no" with
+  "GPS: yes" still gets traffic, and a road shifted off its line goes into
+  the graph on the line. The lights and flares the bake makes for
+  Underground 2 are not written as such; a placed copy of one of the game's
+  lamp models gets that lamp's lights at the save. Road textures named after
   Underground 2's are drawn with the map's own road textures. The editor
   draws a baked road grey: it reads the texture sections as shipped, and the
   textures copied in for the road are in the written files only. In the game
@@ -195,7 +204,10 @@ the entry, and `verify_table.py` checks it.
 - **Edited models:** only the edited level of detail changes. From far away the
   game may still show the shipped shape. Models whose vertices are
   integer-packed (effects 8 and 9) are not written.
-- **New textures:** at most 512 px a side, DXT1 or DXT5.
+- **New textures:** one made from an image is DXT1 or DXT5, at most 512 px a
+  side, or 1024 or 2048 when its edit list `X` line names that as its largest
+  side (the line's sixth field). A copy of a game texture keeps its format and
+  its levels up to 512 px a side.
 - **Collision outside every box:** the nearest box grows to hold it, also
   beyond the game's collision grid (96 m cells, 7680 m by 11040 m over the
   map): the game looks a point outside the grid up in the nearest edge cell
